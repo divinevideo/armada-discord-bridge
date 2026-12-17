@@ -119,7 +119,8 @@ export class PublicCapacityStore {
       await policyLock(tx, communityId, true);
       const [row] = await tx`SELECT * FROM moderation.producer_capacity
         WHERE org_id = ${orgId} AND community_id = ${communityId}`;
-      if (!row || row.complete !== true || row.rekey_pending || !Number.isSafeInteger(row.valid_until) || row.valid_until <= Date.now()) {
+      if (!row) throw new CapacityRefusal("Capacity configuration unavailable");
+      if (row.complete !== true || row.rekey_pending || !Number.isSafeInteger(row.valid_until) || row.valid_until <= Date.now()) {
         throw Error("Capacity policy unavailable");
       }
       const controls = mergedControlEvents(row.controls, row.accepted ?? []);

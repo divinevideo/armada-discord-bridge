@@ -1,3 +1,13 @@
+-- Bind grants to role identity. A new login reusing an old name must not
+-- inherit scope, and a worker must not be able to add a producer grant.
+CREATE TABLE IF NOT EXISTS moderation.producer_scopes (
+  producer regrole NOT NULL,
+  org_id text NOT NULL CHECK (org_id <> ''),
+  community_id text NOT NULL CHECK (community_id ~ '^[0-9a-f]{64}$'),
+  PRIMARY KEY (producer, org_id, community_id)
+);
+REVOKE ALL ON moderation.producer_scopes FROM PUBLIC, moderation_validator, moderation_reports, moderation_api, moderation_operator;
+
 -- A bridge producer needs a current count, including events accepted since
 -- the last observation. Keep read keys, policy membership and reports out of
 -- its login. Return only encrypted wrappers for byte-exact JSON.stringify
@@ -16,9 +26,10 @@ SELECT c.org_id, c.community_id, c.state, c.contract_hash, c.observed_at,
                AND epoch > COALESCE(p.payload->>'rootEpoch', '0')::numeric) AS rekey_pending,
        (SELECT count(*)::int FROM moderation.streams WHERE community_id = c.community_id) AS stream_count
 FROM moderation.public_capacity_state c
-JOIN moderation.community_policy p USING (community_id);
+JOIN moderation.community_policy p USING (community_id)
+JOIN moderation.producer_scopes s USING (org_id, community_id)
+WHERE s.producer = current_user::regrole;
 
 -- Migration 001 replays a schema-wide grant on every boot. Deployments grant
 -- producers USAGE on moderation and SELECT on this view only.
 REVOKE ALL ON moderation.producer_capacity FROM PUBLIC, moderation_validator, moderation_reports, moderation_api, moderation_operator;
-GRANT SELECT ON moderation.producer_capacity TO moderation_operator;

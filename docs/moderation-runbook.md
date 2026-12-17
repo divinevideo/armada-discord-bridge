@@ -316,6 +316,19 @@ from the dedicated signer; no owner private key belongs in a workload.
 
 Mount externally reviewed measurement JSON at MODERATION_CAPACITY_CONTRACT_FILE in the relay plugin, worker, portal and standalone public bridge. MODERATION_SOURCE_SHA is bound to the image build revision; validation compares the contract against that source and the actual native platform. MODERATION_COMMUNITY_ORGS supplies the existing approved organization/community scope. Missing, invalid, mismatched or stale evidence closes new public mutation. Legacy mode keeps its existing behavior. Do not convert synthetic calibration into a launch contract or claim a destination envelope from an emulated build.
 
+Use a dedicated unprivileged database login for each public portal or
+standalone producer. The Compose bootstrap user has administrative rights
+and cannot serve as a restricted login. Keep the producer's existing bridge
+table permissions. After migration 025, the migrator grants that login
+`USAGE` on schema `moderation` and `SELECT` on `moderation.producer_capacity`.
+Only the migrator manages `moderation.producer_scopes`. For each approved
+mapping insert the login as a `regrole`, organization ID and community ID.
+Remove obsolete mappings in the same transaction. The effective database role
+must match the provisioned role. Verify the visible pairs as the producer
+before enabling forwarding. Missing scope, a recreated login or no matching
+observation blocks forwarding. Reconcile scopes after a restore or login
+replacement. Remove the scope rows before dropping a login.
+
 The worker observes actual complete history, bytes, rekeys and streams under its operator database authority. The validator can only read the durable018 state; it repeats current counts under the admission policy lock before mutation. Ordinary chat and managed elective control warn at the warning bound and stop at the pause bound. Only already-verified staff deletion, banlist control and rekey authority can use the finite measured reserve; no caller emergency flag exists. Relay-side self-deletions whose every target the member authored, and authenticated guestbook leaves, use that same measured capacity gate after policy admission; ordinary chat, edits and joins remain paused. Exhaustion, unavailable policy and unknown configuration fail closed. A capacity refusal (pause, unknown or missing contract, exhausted reserve) reaches clients as `rate-limited: room is at capacity, try again later`; all other refusals retain the opaque `blocked:` message. Independently authorized external churn remains a controller-model release assumption.
 
 Member self-deletions and leaves newly remain admissible during a capacity pause.
