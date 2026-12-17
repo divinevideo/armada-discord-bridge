@@ -18,6 +18,8 @@ services:
     build:
       context: .
       target: portal
+      args:
+        VCS_REF: ${PUBLIC_SOURCE_SHA:?Set the reviewed source revision}
     depends_on:
       public-postgres:
         condition: service_healthy
@@ -25,7 +27,10 @@ services:
       - "127.0.0.1:${PUBLIC_PORTAL_PORT:?Choose a separate local port}:8787"
     environment:
       BRIDGE_MODE: public
-      DATABASE_URL: postgres://bridge_public:${PUBLIC_POSTGRES_PASSWORD:?Set a dedicated public database password}@public-postgres/bridge_public
+      DATABASE_URL: postgres://bridge_producer:${PUBLIC_PRODUCER_PASSWORD:?Set the URL-encoded producer password}@public-postgres/bridge_public
+      PORTAL_SCHEMA_MODE: verify
+      MODERATION_COMMUNITY_ORGS: ${PUBLIC_COMMUNITY_ORGS:?Set the approved community to organization JSON}
+      MODERATION_CAPACITY_CONTRACT_FILE: /capacity/contract.json
       PORTAL_HOST: 0.0.0.0
       PORTAL_BASE_URL: ${PUBLIC_PORTAL_BASE_URL:?Set the separate public portal origin}
       PORTAL_SEAL_KEY: ${PUBLIC_PORTAL_SEAL_KEY:?Set a dedicated public seal/session key}
@@ -39,6 +44,13 @@ services:
       PORTAL_ALLOWED_ORIGINS: ${PUBLIC_PORTAL_ALLOWED_ORIGINS:-}
       IMPORT_DEFAULT_RELAYS: ${PUBLIC_IMPORT_DEFAULT_RELAYS:-}
       BLOSSOM_SERVER: ${PUBLIC_BLOSSOM_SERVER:-}
+    volumes:
+      - type: bind
+        source: ${PUBLIC_CAPACITY_CONTRACT_FILE:?Set the path to the reviewed capacity contract outside the checkout}
+        target: /capacity/contract.json
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
 volumes:
   public-pgdata:

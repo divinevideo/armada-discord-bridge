@@ -157,11 +157,29 @@ checked again before effects and history reads. Both lists remain nonempty.
 Missing/invalid public settings fail startup; they never select legacy behavior.
 Public-pairing variables without explicit public mode are rejected.
 
-Use `docker compose -p <separate-project> -f docker-compose.public.yml up --build`
-only when deployment is authorized. This file is standalone, not an override of
-the ordinary compose file. It has its own database/volume and requires separate
-public bot/OAuth credentials, seal/session key, port and origin. Do not point a
-public process at the existing bridge database or give it legacy sealed roots.
+The public Compose file is standalone. Choose a separate project, database,
+bot/OAuth credentials, seal/session key, port and origin. Never give it legacy
+sealed roots. Keep deployment inputs outside the checkout and Docker build
+context. Use a clean checkout at the reviewed release and set
+`PUBLIC_SOURCE_SHA` to its full commit SHA. Set `PUBLIC_COMMUNITY_ORGS` to
+the approved JSON mapping and `PUBLIC_CAPACITY_CONTRACT_FILE` to an absolute
+path readable by UID 10001 containing the reviewed contract for that source
+and platform. Do not override the image's source identity.
+
+For an authorized installation, supply all Compose variables (including a
+separate URL-encoded `PUBLIC_PRODUCER_PASSWORD`) and start only the database
+with `docker compose -p <separate-project> -f docker-compose.public.yml up -d public-postgres`.
+Use an administrative connection to provision the unprivileged
+`bridge_producer` login with the corresponding raw password. Apply both
+migration sets, grant bridge table and sequence access, and register only its
+approved producer scopes as described in the [capacity runbook](docs/moderation-runbook.md#durable-public-capacity).
+Verify this login before starting the portal with
+`docker compose -p <separate-project> -f docker-compose.public.yml up --build public-portal`.
+Startup checks the bridge migration ledger only. The producer-login check
+in the runbook verifies the moderation view, scope and capacity state. Follow
+the same cutover procedure for upgrades. The Compose file does not provision
+a worker, relay or capacity evidence.
+
 The existing Armada popup integration continues using its existing portal;
 OAuth/claim payloads are unchanged. Stopping the separate public deployment is
 its rollback, without cutting over existing bridges.

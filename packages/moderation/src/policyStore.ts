@@ -11,7 +11,7 @@ import { controlState, HEX_ID, inspectRelayEvent, MAX_EVENT_BYTES, verifiedEvent
 type Sql = postgres.Sql | postgres.TransactionSql;
 const LOCK_NAMESPACE = 483210;
 export async function migrateModeration(sql: postgres.Sql): Promise<void> {
-  const bodies = await Promise.all(["001_moderation.sql", "002_reports.sql", "003_stream_retirement.sql", "004_pending_rekeys.sql", "005_observed_members.sql", "006_incoming_moderation.sql", "007_coop_handoff.sql", "008_api_role.sql", "009_api_case_lock.sql", "010_concord_publication_attempt.sql", "011_api_delivery_retry.sql", "012_member_decision_supersession.sql", "013_member_source_order.sql", "014_carrier_references.sql", "015_publication_receipt_ids.sql", "016_guild_scope_order.sql", "017_moderation_lifecycle.sql", "018_public_capacity.sql", "019_audit_restriction_refresh.sql", "020_audit_closure_guard.sql", "021_hold_extension.sql", "022_settled_publication_audit.sql", "023_publication_recovery.sql", "024_removal_progress.sql"].map((name) => readFile(new URL(`../db/migrations/${name}`, import.meta.url), "utf8")));
+  const bodies = await Promise.all(["001_moderation.sql", "002_reports.sql", "003_stream_retirement.sql", "004_pending_rekeys.sql", "005_observed_members.sql", "006_incoming_moderation.sql", "007_coop_handoff.sql", "008_api_role.sql", "009_api_case_lock.sql", "010_concord_publication_attempt.sql", "011_api_delivery_retry.sql", "012_member_decision_supersession.sql", "013_member_source_order.sql", "014_carrier_references.sql", "015_publication_receipt_ids.sql", "016_guild_scope_order.sql", "017_moderation_lifecycle.sql", "018_public_capacity.sql", "019_audit_restriction_refresh.sql", "020_audit_closure_guard.sql", "021_hold_extension.sql", "022_settled_publication_audit.sql", "023_publication_recovery.sql", "024_removal_progress.sql", "025_producer_capacity.sql"].map((name) => readFile(new URL(`../db/migrations/${name}`, import.meta.url), "utf8")));
   await sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(${LOCK_NAMESPACE}, 1)`;
     for (const body of bodies) await tx.unsafe(body);
@@ -25,6 +25,12 @@ export function policyLock(sql: Sql, communityId: string, shared = false) {
 function requireId(value: string): void { if (!HEX_ID.test(value)) throw new Error("Invalid target"); }
 function streamOf(row: Record<string, any>): StreamDescriptor {
   return { communityId: row.community_id, channelId: row.channel_id ?? undefined, plane: row.plane, epoch: String(row.epoch), retiredAt: row.retired_at == null ? undefined : Number(row.retired_at), previousEpoch: row.previous_epoch == null ? undefined : String(row.previous_epoch), previousCommit: row.previous_commit ?? undefined, key: { pk: row.pubkey, convKey: new Uint8Array(row.read_key), restricted: row.restricted } };
+}
+
+export function mergedControlEvents(installed: NostrEvent[], accepted: NostrEvent[]) {
+  const events = [...new Map([...installed, ...accepted].map(event => [event.id, event])).values()];
+  if (events.length > 4096) throw new Error("Control history exceeds bound");
+  return events;
 }
 
 export interface AdmissionTimingSample { innerAdmissionMs: number; action: "accept" | "reject"; eventId?: string }
@@ -84,8 +90,7 @@ export class PolicyStore {
    * the normal installed-policy path refuses. This helper only reads. */
   private async overlay(sql: Sql, communityId: string, payload: Pick<CommunityPolicy, "controlEvents" | "banned" | "rootEpoch">) {
     const accepted = await sql`SELECT event FROM moderation.accepted_control WHERE community_id = ${communityId} LIMIT 4097`;
-    const controlEvents = [...new Map([...payload.controlEvents, ...accepted.map((entry) => entry.event)].map((event) => [event.id, event])).values()];
-    if (controlEvents.length > 4096) throw new Error("Control history exceeds bound");
+    const controlEvents = mergedControlEvents(payload.controlEvents, accepted.map(entry => entry.event));
     const overrides = await sql`SELECT author, blocked FROM moderation.member_bans WHERE community_id = ${communityId}`;
     const banned = new Set<string>(payload.banned);
     for (const override of overrides) {

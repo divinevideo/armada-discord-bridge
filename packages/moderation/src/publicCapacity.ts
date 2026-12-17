@@ -4,7 +4,7 @@ import type postgres from "postgres";
 import { VSK_CHANNEL, VSK_GRANT, VSK_INVITE_REGISTRY, VSK_METADATA, VSK_ROLE, type ParsedEdition } from "@armada-bridge/concord-core";
 import { validateCapacityContract, type PublicCapacityContract } from "./capacityContract";
 import type { CommunityPolicy } from "./contracts";
-import { PolicyStore, policyLock } from "./policyStore";
+import { PolicyStore, policyLock, mergedControlEvents } from "./policyStore";
 export interface PublicCapacitySnapshot { orgId: string; communityId: string; observedAt: number; historyCount: number; historyBytes: number; rekeyCount: number; streamCount: number; inFlight: number; /** Optional monotonic elapsed time through the gate, not full settled admission. */ innerAdmissionMs?: number }
 export interface PublicCapacityState { state: "unknown" | "normal" | "warning" | "paused"; reasonCode: string; remainingBudget: number }
 /** NIP-01 machine-readable prefix: a capacity refusal is a transient limit on
@@ -31,10 +31,17 @@ export function loadPublicCapacity(env: Record<string, string | undefined> = pro
   try { if (env.MODERATION_CAPACITY_CONTRACT_FILE) contract = validateCapacityContract(JSON.parse(readFileSync(env.MODERATION_CAPACITY_CONTRACT_FILE, "utf8")), { sourceSha: env.MODERATION_SOURCE_SHA ?? "", platform: `${process.platform}/${process.arch === "x64" ? "amd64" : process.arch}` }); } catch { /* Invalid/missing evidence blocks public mutation, never startup/read recovery. */ }
   return { communities, contract };
 }
+function historyUsage(controls: CommunityPolicy["controlEvents"], rekeys: CommunityPolicy["controlEvents"]) {
+  return {
+    historyCount: controls.length + rekeys.length,
+    historyBytes: Buffer.byteLength(JSON.stringify(controls)) + Buffer.byteLength(JSON.stringify(rekeys)),
+    rekeyCount: rekeys.length,
+  };
+}
 export async function currentCapacitySnapshot(tx: postgres.TransactionSql, policy: CommunityPolicy, orgId: string, inFlight = 0): Promise<PublicCapacitySnapshot> {
   const rekeys = await tx`SELECT event_id, event FROM moderation.rekey_events WHERE community_id = ${policy.communityId} LIMIT 4097`;
   const [streams] = await tx`SELECT count(*)::int AS n FROM moderation.streams WHERE community_id = ${policy.communityId}`;
-  return { orgId, communityId: policy.communityId, observedAt: Date.now(), historyCount: policy.controlEvents.length + rekeys.length, historyBytes: Buffer.byteLength(JSON.stringify(policy.controlEvents)) + Buffer.byteLength(JSON.stringify(rekeys.map(r => r.event))), rekeyCount: rekeys.length, streamCount: streams.n, inFlight };
+  return { orgId, communityId: policy.communityId, observedAt: Date.now(), ...historyUsage(policy.controlEvents, rekeys.map(r => r.event)), streamCount: streams.n, inFlight };
 }
 export class PublicCapacityStore {
   readonly contractHash: string | null;
@@ -98,14 +105,30 @@ export class PublicCapacityStore {
       const [traffic] = await tx`SELECT EXISTS (SELECT 1 FROM moderation.carriers WHERE community_id = ${policy.communityId}) AS present`;
       if (!traffic.present) return;
     }
+    this.checkCapacity(row, snapshot, urgent);
+  }
+  private checkCapacity(row: postgres.Row | undefined, snapshot: PublicCapacitySnapshot, urgent: boolean) {
     if (!this.contract || !row || row.contract_hash !== this.contractHash || row.state === "unknown") throw new CapacityRefusal("Capacity configuration unavailable");
     const evaluated = evaluatePublicCapacity({ ...snapshot, observedAt: row.observed_at.getTime() }, this.contract, Date.now());
     if (urgent) {
-      if (snapshot.historyBytes > this.contract.maxima.historyBytes || snapshot.rekeyCount > this.contract.maxima.rekeyCount || snapshot.streamCount > this.contract.maxima.streamCount || gateElapsedMs > this.contract.maxima.innerAdmissionMs || evaluated.remainingBudget <= 0) throw new CapacityRefusal("Moderation capacity reserve exhausted");
+      if (snapshot.historyBytes > this.contract.maxima.historyBytes || snapshot.rekeyCount > this.contract.maxima.rekeyCount || snapshot.streamCount > this.contract.maxima.streamCount || (snapshot.innerAdmissionMs ?? 0) > this.contract.maxima.innerAdmissionMs || evaluated.remainingBudget <= 0) throw new CapacityRefusal("Moderation capacity reserve exhausted");
     } else { if (["paused", "unknown"].includes(row.state)) throw new CapacityRefusal("Public capacity paused"); assertPublicChatAllowed(evaluated); }
   }
   async assertPublicProducer(orgId: string, communityId: string): Promise<void> {
-    await this.sql.begin(async tx => { await policyLock(tx, communityId, true); const policy = await new PolicyStore(tx as unknown as postgres.Sql).getPolicy(communityId); if (!policy || !policy.complete || policy.rekeyPending || policy.validUntil <= Date.now()) throw Error("Capacity policy unavailable"); await this.assertAdmission(tx, policy, orgId, false, { bytes: 0 }, 0); });
+    await this.sql.begin(async tx => {
+      await policyLock(tx, communityId, true);
+      const [row] = await tx`SELECT * FROM moderation.producer_capacity
+        WHERE org_id = ${orgId} AND community_id = ${communityId}`;
+      if (!row) throw new CapacityRefusal("Capacity configuration unavailable");
+      if (row.complete !== true || row.rekey_pending || !Number.isSafeInteger(row.valid_until) || row.valid_until <= Date.now()) {
+        throw Error("Capacity policy unavailable");
+      }
+      const controls = mergedControlEvents(row.controls, row.accepted ?? []);
+      this.checkCapacity(row, {
+        orgId, communityId, observedAt: row.observed_at.getTime(),
+        ...historyUsage(controls, row.rekeys ?? []), streamCount: row.stream_count, inFlight: 1,
+      }, false);
+    });
   }
 }
 
