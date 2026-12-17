@@ -175,8 +175,10 @@ migration sets, grant bridge table and sequence access, and register only its
 approved producer scopes as described in the [capacity runbook](docs/moderation-runbook.md#durable-public-capacity).
 Verify this login before starting the portal with
 `docker compose -p <separate-project> -f docker-compose.public.yml up --build public-portal`.
-The portal verifies the pre-migrated schema at startup. The Compose file
-does not provision a worker, relay or capacity evidence.
+Startup checks the bridge migration ledger only. The producer-login check
+in the runbook verifies the moderation view, scope and capacity state. Follow
+the same cutover procedure for upgrades. The Compose file does not provision
+a worker, relay or capacity evidence.
 
 The existing Armada popup integration continues using its existing portal;
 OAuth/claim payloads are unchanged. Stopping the separate public deployment is

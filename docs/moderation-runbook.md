@@ -319,13 +319,19 @@ Mount externally reviewed measurement JSON at MODERATION_CAPACITY_CONTRACT_FILE 
 Use a dedicated unprivileged database login for each public portal or
 standalone producer. The Compose bootstrap user has administrative rights
 and cannot serve as a restricted login. Apply bridge and moderation migrations
-as the migrator before startup. Keep the producer's bridge table permissions,
+as the migrator before startup. From the reviewed checkout with dependencies
+installed, use `bun packages/bridge/src/db/migrate.ts` with `DATABASE_URL`,
+then `MODERATION_MODE=migrate bun packages/moderation/src/index.ts` with
+`MODERATION_DATABASE_URL`. Both must target the same database. Keep the
+producer's bridge table permissions,
 including SELECT on schema_migrations. Set `PORTAL_SCHEMA_MODE=verify` for
 the portal or `BRIDGE_SCHEMA_MODE=verify` for the standalone bridge to check
-the schema without running DDL. After migration 025, the migrator grants that login
+the bridge migration ledger without running DDL. After migration 025, the migrator grants that login
 `USAGE` on schema `moderation` and `SELECT` on `moderation.producer_capacity`.
 Only the migrator manages `moderation.producer_scopes`. For each approved
 mapping insert the login as a `regrole`, organization ID and community ID.
+Use `quote_ident(login_name)::regrole` to preserve exact case. Ensure that the
+login already exists and matches the intended deployment.
 Remove obsolete mappings in the same transaction. The effective database role
 must match the provisioned role. Verify the visible pairs as the producer
 before enabling forwarding. Missing scope, a recreated login or no matching
@@ -334,6 +340,30 @@ replacement. Remove the scope rows before dropping a login. Keep migration
 025 in the migration job during application rollback. Before resuming workers,
 verify that only the migrator can modify scopes and that the previous
 producer grants have been removed if no longer needed.
+
+For an upgrade, record the prior room state and pause reason before draining
+forwarding. Keep external traffic closed through these checks, including on
+rollback. Coordinate the relay plugin, worker and all producers on the same
+reviewed source and its matching measured contract. Start the relay and
+worker first. As the operator, run the observe command below and compare
+its reported contract hash with the independently reviewed hash. Then as
+each producer run:
+
+```sql
+SELECT org_id, community_id, state, contract_hash, observed_at
+FROM moderation.producer_capacity;
+```
+
+Require exactly the approved pairs. A source change changes the contract
+hash. Observation intentionally retains the old hash and can leave an active
+room in `unknown` with reason `capacity_contract_changed`. Restarting does
+not clear it. Only for a previously forwarding room with this confirmed
+mismatch and authorization to resume, use the operator resume command below
+with the new reviewed contract hash. Preserve intentional pauses. Investigate
+other refusals before proceeding. Repeat the producer check and require the
+reviewed hash, `normal` or `warning`, and a non-future observation no older
+than the contract's `maxSampleAgeMs` for each room being activated. Keep
+forwarding off if any required check fails. Never edit the latch directly.
 
 The worker observes actual complete history, bytes, rekeys and streams under its operator database authority. The validator can only read the durable018 state; it repeats current counts under the admission policy lock before mutation. Ordinary chat and managed elective control warn at the warning bound and stop at the pause bound. Only already-verified staff deletion, banlist control and rekey authority can use the finite measured reserve; no caller emergency flag exists. Relay-side self-deletions whose every target the member authored, and authenticated guestbook leaves, use that same measured capacity gate after policy admission; ordinary chat, edits and joins remain paused. Exhaustion, unavailable policy and unknown configuration fail closed. A capacity refusal (pause, unknown or missing contract, exhausted reserve) reaches clients as `rate-limited: room is at capacity, try again later`; all other refusals retain the opaque `blocked:` message. Independently authorized external churn remains a controller-model release assumption.
 
