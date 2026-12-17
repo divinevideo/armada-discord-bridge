@@ -69,7 +69,9 @@ process.on("SIGTERM", () => void shutdown());
 
 async function main(): Promise<void> {
 const config = loadConfig();
-const applied = await migrate(config.databaseUrl);
+const schemaMode = process.env.BRIDGE_SCHEMA_MODE;
+if (schemaMode && schemaMode !== "verify") throw new Error("Invalid schema mode");
+const applied = await migrate(config.databaseUrl, { readOnly: schemaMode === "verify" });
 shutdownState.signal.throwIfAborted();
 if (applied.length) console.log(`bridge: migrations applied: ${applied.join(", ")}`);
 

@@ -6,6 +6,10 @@ CREATE TABLE IF NOT EXISTS moderation.producer_scopes (
   community_id text NOT NULL CHECK (community_id ~ '^[0-9a-f]{64}$'),
   PRIMARY KEY (producer, org_id, community_id)
 );
+-- Older migrators replay 001's blanket DML grant without this REVOKE.
+-- Default-deny RLS keeps scopes owner-only through that rollback. The view
+-- reads as the table owner and filters by the caller's exact role OID.
+ALTER TABLE moderation.producer_scopes ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON moderation.producer_scopes FROM PUBLIC, moderation_validator, moderation_reports, moderation_api, moderation_operator;
 
 -- A bridge producer needs a current count, including events accepted since
@@ -28,7 +32,7 @@ SELECT c.org_id, c.community_id, c.state, c.contract_hash, c.observed_at,
 FROM moderation.public_capacity_state c
 JOIN moderation.community_policy p USING (community_id)
 JOIN moderation.producer_scopes s USING (org_id, community_id)
-WHERE s.producer = current_user::regrole;
+WHERE s.producer = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user);
 
 -- Migration 001 replays a schema-wide grant on every boot. Deployments grant
 -- producers USAGE on moderation and SELECT on this view only.

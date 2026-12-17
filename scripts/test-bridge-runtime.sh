@@ -31,13 +31,19 @@ fi
 # Public, deterministic test-only key material; no live Discord/invite config.
 # No entrypoint or command override: this must run the actual default startup.
 for mode in legacy public; do
+  login=bridge
   mode_args=(-e "BRIDGE_MODE=$mode")
   if [ "$mode" = public ]; then
+    # Only the migration identity may create schema objects.
+    docker exec "$database" psql -v ON_ERROR_STOP=1 -U bridge -d bridge -c \
+      'CREATE ROLE producer LOGIN; GRANT USAGE ON SCHEMA public TO producer; GRANT SELECT ON schema_migrations TO producer;'
+    login=producer
+    mode_args+=(-e BRIDGE_SCHEMA_MODE=verify)
     mode_args+=(-e 'BRIDGE_PUBLIC_CHANNELS={"guildId":"100000000000000001","channelIds":["100000000000000002"],"excludedCategoryIds":["100000000000000003"]}')
   fi
   if ! python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=90).returncode)' docker run --rm --name "$name" --network "$network" \
     "${mode_args[@]}" \
-    -e "DATABASE_URL=postgres://bridge@$database:5432/bridge" \
+    -e "DATABASE_URL=postgres://$login@$database:5432/bridge" \
     -e BRIDGE_MASTER_SECRET=0000000000000000000000000000000000000000000000000000000000000001 \
     -e BRIDGE_PRIMARY_KEY=0000000000000000000000000000000000000000000000000000000000000001 \
     "$BRIDGE_TEST_IMAGE" >"$work/startup.log" 2>&1; then
