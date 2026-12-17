@@ -72,6 +72,46 @@ test("public producers stop at the durable latch and missing scope before any ex
  await expect(new PublicCapacityGuard(sql, { communities, contract: undefined }).assertPublicProducer(f.community.idHex)).rejects.toThrow();
 });
 
+test("a producer can check live capacity without access to moderation keys, evidence or writes", async () => {
+ const g = await moderationFixture(), id = g.community.idHex;
+ const role = "producer_" + crypto.randomUUID().replaceAll("-", "");
+ const portal = postgres(process.env.DATABASE_URL!, { connection: { options: "-c role=" + role }, onnotice() {} });
+ const config = { ...contract, thresholds: { ...contract.thresholds, pauseHistoryCount: g.policy.controlEvents.length + 2, warningHistoryCount: 1 } };
+ const guard = new PublicCapacityGuard(portal, { communities: new Map([[id, org]]), contract: config });
+ await sql.unsafe(`CREATE ROLE ${role} NOLOGIN`);
+ try {
+   await new PolicyStore(sql).install(g.policy, [g.chatStream, g.controlStream, g.guestbookStream], 0);
+   const capacity = new PublicCapacityStore(sql, config);
+   await capacity.observeCurrent(org, id);
+   await sql.unsafe(`GRANT USAGE ON SCHEMA moderation TO ${role}`);
+   await sql.unsafe(`GRANT SELECT ON moderation.producer_capacity TO ${role}`);
+   await migrateModeration(sql);
+   for (const table of ["streams", "cases", "member_bans", "community_policy", "public_capacity_state"]) {
+     await expect(portal.unsafe("SELECT * FROM moderation." + table).execute()).rejects.toMatchObject({ code: "42501" });
+   }
+   await expect(portal`UPDATE moderation.public_capacity_state SET state = 'normal' WHERE community_id = ${id}`.execute()).rejects.toMatchObject({ code: "42501" });
+   await expect(guard.assertPublicProducer(id)).resolves.toBeUndefined();
+   await expect(new PublicCapacityStore(portal, config).assertPublicProducer("other", id)).rejects.toThrow();
+   const known = g.policy.controlEvents[0];
+   await sql`INSERT INTO moderation.accepted_control VALUES (${id}, ${known.id}, ${sql.json(known as never)})`;
+   await expect(guard.assertPublicProducer(id)).resolves.toBeUndefined();
+   const pending = { ...known, id: "de".repeat(32) };
+   await sql`INSERT INTO moderation.accepted_control VALUES (${id}, ${pending.id}, ${sql.json(pending as never)})`;
+   await expect(guard.assertPublicProducer(id)).rejects.toThrow("Public capacity unavailable");
+   await sql`DELETE FROM moderation.accepted_control WHERE community_id = ${id}`;
+   await sql`INSERT INTO moderation.rekey_events VALUES (${pending.id}, ${id}, 1, ${sql.json(pending as never)})`;
+   await expect(guard.assertPublicProducer(id)).rejects.toThrow("Capacity policy unavailable");
+   await sql`DELETE FROM moderation.rekey_events WHERE community_id = ${id}`;
+   await capacity.pause({ orgId: org, communityId: id, reasonCode: "operator_pause" });
+   await expect(guard.assertPublicProducer(id)).rejects.toThrow("Public capacity paused");
+ } finally {
+   await portal.end();
+   await sql.unsafe(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+   await sql`DELETE FROM moderation.public_capacity_state WHERE community_id = ${id}`;
+   await sql`DELETE FROM moderation.community_policy WHERE community_id = ${id}`;
+ }
+});
+
 test("actual validator permits cited moderation and member self-delete in reserve, blocks elective control, then exhausts reserve", async () => {
  const g = await moderationFixture(), group = g.community.idHex, scope = new Map([[group, org]]), installer = new PolicyStore(sql);
  const n = g.policy.controlEvents.length;
