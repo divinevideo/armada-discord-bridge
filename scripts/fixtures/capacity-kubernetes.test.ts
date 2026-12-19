@@ -799,3 +799,12 @@ test('a relay forward is replaced on the same local port when it dies or ages ou
   await expect(backend.refreshRelayTransport('capacity-synthetic-1')).rejects.toThrow('ownership');
   await expect(backend.refreshRelayTransport('not-owned')).rejects.toThrow('not created by this measurement');
 });
+
+import { restartMustRetain } from './strfry-capacity';
+test('only an event the relay accepted before a restart must survive it', () => {
+  expect(restartMustRetain(16, { accepted: true } as any)).toBe(true);
+  // A pre-restart event refused at its deadline was never stored; its absence is not data loss.
+  expect(restartMustRetain(256, { accepted: false } as any)).toBe(false);
+  expect(restartMustRetain(0, { accepted: true } as any)).toBe(false);
+  expect(restartMustRetain(16, undefined)).toBe(false);
+});

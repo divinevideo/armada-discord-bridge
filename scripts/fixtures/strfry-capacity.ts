@@ -134,6 +134,11 @@ export function capacityCalibrationLauncher(configPath = "/capacity/calibration.
   return `import { readFileSync } from 'node:fs';\nimport postgres from '/opt/divine/node_modules/postgres/src/index.js';\nimport { runPlugin } from '/opt/divine/packages/moderation/src/strfryPlugin.ts';\nimport { PolicyStore } from '/opt/divine/packages/moderation/src/policyStore.ts';\nconst sql=postgres(process.env.MODERATION_DATABASE_URL,{max:1,onnotice:()=>{}});\nconsole.error(JSON.stringify({type:'capacity_calibration_launcher',pid:process.pid,synthetic:true}));\ntry{await runPlugin(process.stdin,line=>new Promise((resolve,reject)=>process.stdout.write(line,e=>e?reject(e):resolve())),(event,signal)=>{const data=JSON.parse(readFileSync(${JSON.stringify(configPath)},'utf8'));const store=new PolicyStore(sql,{capacity:{communities:new Map(data.communities),contract:data.contract},onAdmissionTiming:timing=>console.error(JSON.stringify({type:'moderation_admission_timing',eventId:event.id,...timing}))});return store.admit(event,signal);});}finally{await sql.end({timeout:1});}\n`;
 }
 
+/** A restart must retain only what the relay stored. The pre-restart event can
+ * be refused at the admission deadline, and an absent refused event is not loss. */
+export function restartMustRetain(historyCount: number, beforeRestart: Pick<CapacitySample, "accepted"> | undefined): boolean {
+  return historyCount > 0 && beforeRestart?.accepted === true;
+}
 export function expectedCapacityAcceptance(id: CapacityCaseId, historyCount: number): boolean {
   return !["plugin_failure", "external_timeout", "sql_timeout"].includes(id) && (historyCount > 0 || id === "append" || id === "rekey");
 }
@@ -500,9 +505,9 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
           // forward the Kubernetes API has cut, or is about to, can be replaced.
           const refreshedUrl = kube ? await kube.refreshRelayTransport(instance.name) : undefined;
           if (refreshedUrl) { instance.publisher.ws.close(); instance.subscriber.ws.close(); instance = await connect(instance.name, refreshedUrl); }
-          let beforeRestart: NostrEvent | undefined;
-          if (entry.id === "warm" || entry.id === "restart") { beforeRestart = f.message(sequence++); const warm = await sample(instance, f, entry.id, count > 0, beforeRestart); entry.samples.push(warm); }
-          if (entry.id === "restart") { instance.publisher.ws.close(); instance.subscriber.ws.close(); const restartedUrl = kube ? await kube.restart(instance.name) : (await docker("restart", instance.name), `ws://127.0.0.1:${(await docker("port", instance.name, "7777/tcp")).split(":").at(-1)}`); const port = new URL(restartedUrl).port; await ready(port); const publisher = await socket(`ws://127.0.0.1:${port}`), subscriber = await socket(`ws://127.0.0.1:${port}`); sockets.push(publisher.ws, subscriber.ws); subscriber.ws.send(JSON.stringify(["REQ", "after-restart", { kinds: [1059] }])); await until(() => subscriber.messages.some((m) => m[0] === "EOSE") ? true : undefined, 5000); instance = { name: instance.name, publisher, subscriber }; if (count > 0 && beforeRestart && !await publisher.query(beforeRestart.id)) throw new SafeDiagnostic("Accepted carrier lost across actual relay restart"); }
+          let beforeRestart: NostrEvent | undefined, warmBeforeRestart: CapacitySample | undefined;
+          if (entry.id === "warm" || entry.id === "restart") { beforeRestart = f.message(sequence++); warmBeforeRestart = await sample(instance, f, entry.id, count > 0, beforeRestart); entry.samples.push(warmBeforeRestart); }
+          if (entry.id === "restart") { instance.publisher.ws.close(); instance.subscriber.ws.close(); const restartedUrl = kube ? await kube.restart(instance.name) : (await docker("restart", instance.name), `ws://127.0.0.1:${(await docker("port", instance.name, "7777/tcp")).split(":").at(-1)}`); const port = new URL(restartedUrl).port; await ready(port); const publisher = await socket(`ws://127.0.0.1:${port}`), subscriber = await socket(`ws://127.0.0.1:${port}`); sockets.push(publisher.ws, subscriber.ws); subscriber.ws.send(JSON.stringify(["REQ", "after-restart", { kinds: [1059] }])); await until(() => subscriber.messages.some((m) => m[0] === "EOSE") ? true : undefined, 5000); instance = { name: instance.name, publisher, subscriber }; if (restartMustRetain(count, warmBeforeRestart) && !await publisher.query(beforeRestart!.id)) throw new SafeDiagnostic("Accepted carrier lost across actual relay restart"); }
           for (let rep = 0; rep < matrix.repetitions; rep++) {
             if (entry.id === "cold" && rep > 0) { instance.publisher.ws.close(); instance.subscriber.ws.close(); await removeRelay(instance.name); instance = await start(entry.id); }
             const event = entry.id === "append" ? f.append() : entry.id === "rekey" ? f.rekey(sequence++) : f.message(sequence++);
