@@ -715,6 +715,19 @@ injected into the relay image. The current destination matrix describes 2 CPU /
 1 GiB relay limits and 2 CPU / 8 GiB database limits; update it only with actual
 reviewed deployment readbacks.
 
+The destination matrix sizes the cache cases from the deployment, not from the
+4096-event protocol ceiling. A cache case counts history only from samples the
+relay accepted, and admission refuses a room long before 4096 events. The
+2026-12-19 production run first refused at 61 events, so a 4096-entry working
+set can never be reached and both cache cases would stay unsupported. The
+destination matrix asks for 256 entries and 4 MiB: four times the largest
+history one room can reach under any contract that run supports, which is
+below 64 events of at most about 16 KiB each. The relay holds every admitted
+history at once, so this covers only deployments whose `MODERATION_COMMUNITY_ORGS`
+maps a single community. Before mapping more communities, multiply the per-room
+bound by their number, raise both working sets to match, and calibrate again.
+The disposable Docker matrix keeps the larger working set.
+
 Supply `CAPACITY_DATABASE_URL` using approved private credential tooling, without
 printing it or storing it in the metadata JSON. Only its credentials, database
 and permitted TLS setting are used: its hostname and port are replaced with the
