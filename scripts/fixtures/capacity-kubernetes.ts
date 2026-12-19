@@ -209,7 +209,24 @@ export function kubectlFailure(args: string[], stderr: string): string {
   const category = match ? match[1].replace('$1', match[0]![1] ?? '') : 'unclassified';
   return `Capacity Kubernetes command failed: ${verb} (${category}; diagnostics withheld)`;
 }
-export async function capacityCommand(args: string[], input?: string): Promise<string> {
+// Commands that can run again without a second effect: reads, and execs that
+// only check identity or replace an uploaded fixture atomically.
+const REPEATABLE_VERBS = ['get', 'logs', 'wait', 'exec'];
+// Faults of the API path (Connect Gateway disconnects, token refresh, throttling),
+// not results of the command itself.
+const TRANSIENT_FAILURES = ['connection lost', 'connection refused', 'timeout', 'ServiceUnavailable', 'InternalError', 'TooManyRequests', 'Unauthorized', 'unclassified'];
+export async function capacityCommand(args: string[], input?: string, retryDelaysMs: readonly number[] = [2000, 5000]): Promise<string> {
+  const verb = args.find(arg => KUBECTL_VERBS.includes(arg));
+  for (let attempt = 0; ; attempt++) {
+    try { return await capacityCommandOnce(args, input); }
+    catch (error) {
+      const category = error instanceof SafeDiagnostic ? error.message.match(/\(([^;]+);/)?.[1] : undefined;
+      if (attempt >= retryDelaysMs.length || !verb || !REPEATABLE_VERBS.includes(verb) || !category || !TRANSIENT_FAILURES.includes(category)) throw error;
+      await Bun.sleep(retryDelaysMs[attempt]);
+    }
+  }
+}
+async function capacityCommandOnce(args: string[], input?: string): Promise<string> {
   let result: [string, number, string];
   try {
     const child = Bun.spawn(args, { stdin: input === undefined ? 'ignore' : new Blob([input]), stdout: 'pipe', stderr: 'pipe', env: childEnvironment() });

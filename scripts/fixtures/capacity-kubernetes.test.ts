@@ -815,14 +815,14 @@ test('a failed kubectl command names its verb and a safe category, never its out
     const script = join(dir, 'kubectl');
     await writeFile(script, `#!/bin/sh\necho "postgres://user:hunter2@10.0.0.2/db" >&2\necho "command terminated with exit code 3" >&2\nexit 1\n`);
     await chmod(script, 0o755);
-    const error = await capacityCommand([script, '--context=x', '--request-timeout=30s', '-n', 'ns', 'exec', 'pod', '--', 'true']).catch((e: unknown) => e) as Error;
+    const error = await capacityCommand([script, '--context=x', '--request-timeout=30s', '-n', 'ns', 'exec', 'pod', '--', 'true'], undefined, []).catch((e: unknown) => e) as Error;
     expect(error).toBeInstanceOf(SafeDiagnostic);
     expect(error.message).toBe('Capacity Kubernetes command failed: exec (exit code 3; diagnostics withheld)');
     expect(error.message).not.toContain('hunter2');
     await writeFile(script, `#!/bin/sh\necho 'Error from server (NotFound): pods "x" not found' >&2\nexit 1\n`);
-    expect(((await capacityCommand([script, '-n', 'ns', 'get', 'pod', 'x']).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: get (NotFound; diagnostics withheld)');
+    expect(((await capacityCommand([script, '-n', 'ns', 'get', 'pod', 'x'], undefined, []).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: get (NotFound; diagnostics withheld)');
     await writeFile(script, `#!/bin/sh\necho 'something unexpected' >&2\nexit 1\n`);
-    expect(((await capacityCommand([script, 'logs', 'x']).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: logs (unclassified; diagnostics withheld)');
+    expect(((await capacityCommand([script, 'logs', 'x'], undefined, []).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: logs (unclassified; diagnostics withheld)');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -845,4 +845,26 @@ test('a replaced forward is rebound only after the old kubectl has released its 
   release();
   expect(await refreshed).toBe('ws://127.0.0.1:17777');
   expect(events).toEqual(['stop', 'exited', 'bind', 'bind']);
+});
+
+import { readFile } from 'node:fs/promises';
+test('a transient API failure on a repeatable kubectl command is retried; a real failure is not', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-retry-'));
+  try {
+    const script = join(dir, 'kubectl'), count = join(dir, 'count');
+    // Fails with a gateway disconnect on the first call only.
+    await writeFile(script, `#!/bin/sh\nn=$(cat ${count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${count}\nif [ "$n" -eq 1 ]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi\necho ok\n`);
+    await chmod(script, 0o755);
+    expect(await capacityCommand([script, '-n', 'ns', 'get', 'pod', 'x'], undefined, [1])).toBe('ok');
+    expect((await readFile(count, 'utf8')).trim()).toBe('2');
+    // create is not repeatable: one attempt only.
+    await rm(count);
+    await expect(capacityCommand([script, '-n', 'ns', 'create', '-f', '-'], '{}', [1])).rejects.toThrow('create (connection lost');
+    expect((await readFile(count, 'utf8')).trim()).toBe('1');
+    // A command that ran and failed inside the Pod is a result, not a transport fault.
+    await writeFile(script, `#!/bin/sh\nn=$(cat ${count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${count}\necho "command terminated with exit code 2" >&2; exit 1\n`);
+    await rm(count);
+    await expect(capacityCommand([script, 'exec', 'x', '--', 'false'], undefined, [1, 1])).rejects.toThrow('exec (exit code 2');
+    expect((await readFile(count, 'utf8')).trim()).toBe('1');
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
