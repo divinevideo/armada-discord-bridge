@@ -85,6 +85,19 @@ import { controlState, verifiedEvent, inspectRelayEvent } from "./relayPolicy";
 import { bytesToHex, openWrap, parseEdition } from "@armada-bridge/concord-core";
 
 describe("capacity measurement fixtures", () => {
+  it("keeps signed calibration events inside the relay age window on later runs", () => {
+    for (const startedAt of [Date.UTC(2026, 11, 19), Date.UTC(2032, 1, 29, 23, 59)]) {
+      const fixture = capacityFixture(2, { startedAt });
+      const append = fixture.append(), chat = fixture.message(1), rekey = fixture.rekey(2);
+      for (const event of [...fixture.policy.controlEvents, append, chat, rekey]) {
+        const age = Math.floor(startedAt / 1000) - verifiedEvent(event).created_at;
+        expect(age).toBeGreaterThanOrEqual(0);
+        expect(age).toBeLessThan(94_608_000);
+      }
+      expect(append.created_at).toBeLessThan(chat.created_at);
+      expect(capacityFixture(2, { startedAt }).fixtureHash).toBe(fixture.fixtureHash);
+    }
+  });
   it("counts deterministic distinct valid signed editions with monotonic valid chains", () => {
     for (const count of [0, 1, 16]) {
       const first = capacityFixture(count, { roots: 3, channels: 4 }), second = capacityFixture(count, { roots: 3, channels: 4 });

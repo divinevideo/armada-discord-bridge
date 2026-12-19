@@ -45,8 +45,13 @@ export function validateMatrix(value: unknown): CapacityMatrix {
 }
 
 /** Every counted history item is a distinct valid owner edition in a contiguous chain. */
-export function capacityFixture(historyCount: number, options: { label?: string; roots?: number; channels?: number; large?: boolean } = {}) {
+export function capacityFixture(historyCount: number, options: { startedAt?: number; label?: string; roots?: number; channels?: number; large?: boolean } = {}) {
   if (!Number.isSafeInteger(historyCount) || historyCount < 0 || historyCount > 4095) throw new SafeDiagnostic("Invalid history count");
+  // Fixed historical dates eventually fail strfry's age check before reaching policy.
+  // Use one UTC day per run so the signed fixtures are reproducible across midnight.
+  const dayStart = Math.floor((options.startedAt ?? Date.now()) / 86_400_000) * 86_400;
+  const historyStart = dayStart - 86_400;
+  const messageStartMs = (dayStart - 3_600) * 1_000;
   const label = options.label ?? "fixture", ownerKey = seed(label + ":owner"), memberKey = seed(label + ":member");
   const owner = getPublicKey(ownerKey), member = getPublicKey(memberKey), ownerSalt = seed(label + ":salt"), id = communityIdOf(hex32(owner), ownerSalt);
   const rootCount = options.roots ?? 1;
@@ -69,7 +74,7 @@ export function capacityFixture(historyCount: number, options: { label?: string;
     const metadata = options.large && index >= channelCount;
     const entity = metadata ? community.id : channels[index < channelCount ? index : 0];
     const previous = heads.get(bytesToHex(entity)), version = (previous?.version ?? 0n) + 1n;
-    const common = { actorPubkey: owner, version, prevHash: previous?.hash, createdAtSecs: 1700000000 + index };
+    const common = { actorPubkey: owner, version, prevHash: previous?.hash, createdAtSecs: historyStart + index };
     const rumor = metadata ? buildMetadataEdition(id, { name: "Synthetic capacity fixture", description: "x".repeat(10000), relays: ["wss://relay.example"] }, common) : buildChannelEdition(entity, { name: "synthetic-" + index, private: false }, common);
     heads.set(bytesToHex(entity), { version, hash: editionHash(entity, version, previous?.hash, new TextEncoder().encode(rumor.content)) });
     const group = controlGroups[index % rootCount];
@@ -81,8 +86,8 @@ export function capacityFixture(historyCount: number, options: { label?: string;
   const folded = controlState(policy).folded;
   if (folded.incomplete.length || new Set(controlEvents.map((e) => e.id)).size !== historyCount || controlEvents.some((e) => !verifyEvent(e))) throw new SafeDiagnostic("Capacity fixture failed contiguous valid history validation");
   const channelId = bytesToHex(channels[0]), chat = channelGroupKey(community.root, channels[0], community.rootEpoch);
-  const message = (sequence: number) => sealed(buildRumor({ pubkey: member, kind: 9, content: "Synthetic capacity message " + sequence, tags: channelBindingTags(channelId, community.rootEpoch), ms: 1701000000000 + sequence }), chat, memberKey);
-  const rekey = (sequence = 0) => sealed(buildRekeyRumors(owner, { scope: { kind: "root" }, newEpoch: community.rootEpoch + 1n, prevEpoch: community.rootEpoch, prevCommit: bytesToHex(epochKeyCommitment(community.rootEpoch, community.root)) }, [], 1701000000000 + sequence)[0], rekeyGroup, ownerKey);
+  const message = (sequence: number) => sealed(buildRumor({ pubkey: member, kind: 9, content: "Synthetic capacity message " + sequence, tags: channelBindingTags(channelId, community.rootEpoch), ms: messageStartMs + sequence }), chat, memberKey);
+  const rekey = (sequence = 0) => sealed(buildRekeyRumors(owner, { scope: { kind: "root" }, newEpoch: community.rootEpoch + 1n, prevEpoch: community.rootEpoch, prevCommit: bytesToHex(epochKeyCommitment(community.rootEpoch, community.root)) }, [], messageStartMs + sequence)[0], rekeyGroup, ownerKey);
   return { policy, streams, message, rekey, append: () => makeEdition(historyCount), historyBytes: Buffer.byteLength(JSON.stringify(controlEvents)), fixtureHash: hash(JSON.stringify(controlEvents)), verifyChain: () => controlState(policy).folded.incomplete.length === 0 };
 }
 
@@ -464,7 +469,7 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
         const points = [...matrix.historyPoints];
         for (let pointIndex = 0; pointIndex < points.length; pointIndex++) {
           const count = points[pointIndex];
-          const f = capacityFixture(count, { label: `${entry.id}:${count}`, roots: entry.id === "held_roots" || entry.id === "rekey" ? matrix.heldRoots : 1, channels: entry.id === "stream_growth" ? matrix.channels : 1, large: entry.id === "cache_bytes" });
+          const f = capacityFixture(count, { startedAt: report.startedAt, label: `${entry.id}:${count}`, roots: entry.id === "held_roots" || entry.id === "rekey" ? matrix.heldRoots : 1, channels: entry.id === "stream_growth" ? matrix.channels : 1, large: entry.id === "cache_bytes" });
           fixtureHashes.push(f.fixtureHash); communities.push([f.policy.communityId, "synthetic-capacity"]);
           await writeFile(join(directory, "calibration.json"), JSON.stringify({ contract: synthetic, communities }));
           if (kube) await kube.updateFixtures(directory);
