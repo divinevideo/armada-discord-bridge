@@ -765,8 +765,34 @@ proof of identical performance.
 Review all raw cases, unsupported outcomes, latency and late-work observations,
 resource contention, schema/source evidence and the separate controller model
 before deriving candidate bounds. Target checks do not establish the production
-controller/intervention assumptions or certify the envelope. Do not edit false
-provenance bits or convert synthetic calibration into public admission evidence.
+controller/intervention assumptions or certify the envelope. Do not edit
+provenance flags by hand or convert synthetic calibration into public admission
+evidence.
+
+Build a candidate contract only with `scripts/fixtures/capacity-contract.ts`,
+from one destination run's `measurement-report.json` and
+`destination-observations.json`:
+
+```sh
+bun scripts/fixtures/capacity-contract.ts measurement-report.json destination-observations.json contract.json \
+  --pause=N --warning=N --reserve=N --max-sample-age-ms=30000 --reviewer=NAME --review=https://...
+```
+
+It refuses unless the readbacks show the deployed relay image and resources,
+matching but separate storage, the measured database image, and an isolated,
+empty and unprivileged benchmark database. It also refuses unless every case was
+measured and the pause is at or below the measured candidate. `--reviewer` and
+`--review` name who reviewed the controller-model assumption, that churn from
+independently authorized actors between operator observations fits within the
+reserve, and where that review is recorded. Only then does it set
+`destinationMatched` and `controllerModelVerified`, the two flags the production
+validator requires. The run is otherwise unchanged, and the contract keeps the
+raw run's hash. The history maximum is pause plus reserve plus measured
+in-flight plus one. The other maxima and the observed latency are the highest
+passing values at or below that history. The worker observes every 5 seconds,
+so 30 seconds tolerates several missed observations. The output file is written
+once with mode 0600 and never overwritten.
+
 With an independently reviewed candidate contract, repeat on a **new empty,
 migrated benchmark database** using `CAPACITY_MODE=entrypoint` and
 `CAPACITY_CONTRACT_FILE`. That phase invokes the unchanged image's real policy
