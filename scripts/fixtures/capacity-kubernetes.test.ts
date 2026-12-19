@@ -808,3 +808,41 @@ test('only an event the relay accepted before a restart must survive it', () => 
   expect(restartMustRetain(0, { accepted: true } as any)).toBe(false);
   expect(restartMustRetain(16, undefined)).toBe(false);
 });
+
+test('a failed kubectl command names its verb and a safe category, never its output', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-command-'));
+  try {
+    const script = join(dir, 'kubectl');
+    await writeFile(script, `#!/bin/sh\necho "postgres://user:hunter2@10.0.0.2/db" >&2\necho "command terminated with exit code 3" >&2\nexit 1\n`);
+    await chmod(script, 0o755);
+    const error = await capacityCommand([script, '--context=x', '--request-timeout=30s', '-n', 'ns', 'exec', 'pod', '--', 'true']).catch((e: unknown) => e) as Error;
+    expect(error).toBeInstanceOf(SafeDiagnostic);
+    expect(error.message).toBe('Capacity Kubernetes command failed: exec (exit code 3; diagnostics withheld)');
+    expect(error.message).not.toContain('hunter2');
+    await writeFile(script, `#!/bin/sh\necho 'Error from server (NotFound): pods "x" not found' >&2\nexit 1\n`);
+    expect(((await capacityCommand([script, '-n', 'ns', 'get', 'pod', 'x']).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: get (NotFound; diagnostics withheld)');
+    await writeFile(script, `#!/bin/sh\necho 'something unexpected' >&2\nexit 1\n`);
+    expect(((await capacityCommand([script, 'logs', 'x']).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: logs (unclassified; diagnostics withheld)');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a replaced forward is rebound only after the old kubectl has released its port', async () => {
+  const events: string[] = [];
+  let attempts = 0;
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, async () => JSON.stringify({ metadata: { uid: 'owned-relay-uid' } }), async (_args, _port, localPort) => {
+    attempts++;
+    events.push('bind');
+    // The first rebind still races an unreleased listener; the retry succeeds.
+    if (attempts === 1) throw new SafeDiagnostic('Private benchmark port-forward did not become ready');
+    return { url: `ws://127.0.0.1:${localPort}`, stop() {}, alive: () => true };
+  });
+  let release!: () => void;
+  const old = { url: 'ws://127.0.0.1:17777', stop: () => { events.push('stop'); }, alive: () => false, exited: new Promise<void>(resolve => { release = () => { events.push('exited'); resolve(); }; }) };
+  (backend as any).pods.set('capacity-synthetic-1', { uid: 'owned-relay-uid', forward: old, forwardStarted: Date.now() });
+  const refreshed = backend.refreshRelayTransport('capacity-synthetic-1');
+  await Bun.sleep(20);
+  expect(events).toEqual(['stop']);
+  release();
+  expect(await refreshed).toBe('ws://127.0.0.1:17777');
+  expect(events).toEqual(['stop', 'exited', 'bind', 'bind']);
+});
