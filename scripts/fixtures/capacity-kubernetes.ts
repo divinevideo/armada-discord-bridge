@@ -204,8 +204,8 @@ export interface Forward {
 async function discard(reader: { read(): Promise<{ done: boolean }> }) {
   try { while (!(await reader.read()).done); } catch { /* the process is gone */ }
 }
-export async function forward(args: string[], remotePort = 7777): Promise<Forward> {
-  const child = Bun.spawn([...args.slice(0, -1).map(arg => arg.startsWith('--request-timeout=') ? '--request-timeout=0' : arg), 'port-forward', args.at(-1)!, '--address=127.0.0.1', `:${remotePort}`], { stdout: 'pipe', stderr: 'pipe', env: childEnvironment() });
+export async function forward(args: string[], remotePort = 7777, localPort?: number): Promise<Forward> {
+  const child = Bun.spawn([...args.slice(0, -1).map(arg => arg.startsWith('--request-timeout=') ? '--request-timeout=0' : arg), 'port-forward', args.at(-1)!, '--address=127.0.0.1', `${localPort ?? ''}:${remotePort}`], { stdout: 'pipe', stderr: 'pipe', env: childEnvironment() });
   let exited = false; void child.exited.then(() => { exited = true; });
   // kubectl writes "Handling connection for N" to stdout and connection errors
   // to stderr for as long as the forward lives. Nothing read either pipe after
@@ -232,9 +232,12 @@ export class KubernetesCapacity {
   readonly evidence: Json = { version: 1, certified: false, controllerModelVerified: false, destinationMatched: false, relayObservations: [] };
   private databasePrimary?: { name: string; uid: string; address: string };
   private databaseForward?: Forward;
+  private databaseForwardArgs?: string[];
+  private databaseForwardStarted = 0;
+  private databaseRefresh?: Promise<void>;
   private closed = false;
   private pods = new Map<string, { uid: string; forward?: Forward }>();
-  constructor(c: unknown, private matrix: CapacityMatrix, private execute: Run = capacityCommand, private portForward: (args: string[], remotePort?: number) => Promise<Forward> = forward) { this.config = destinationConfig(c); }
+  constructor(c: unknown, private matrix: CapacityMatrix, private execute: Run = capacityCommand, private portForward: (args: string[], remotePort?: number, localPort?: number) => Promise<Forward> = forward) { this.config = destinationConfig(c); }
   private args() { return ['kubectl', `--context=${this.config.context}`, '--request-timeout=30s', '-n', this.config.namespace]; }
   private async json(args: string[]) { return JSON.parse(await this.execute([...this.args(), ...args, '-o', 'json'])); }
   async prepare() {
@@ -275,10 +278,7 @@ export class KubernetesCapacity {
     need(this.databasePrimary && !this.databaseForward, 'Verified CNPG primary transport required');
     const anchor = this.databasePrimary;
     const args = ['kubectl', `--context=${this.config.context}`, '--request-timeout=30s', '-n', this.config.databaseCluster.namespace];
-    const check = async () => {
-      const pod = JSON.parse(await this.execute([...args, 'get', 'pod', anchor.name, '-o', 'json']));
-      need(pod.metadata?.uid === anchor.uid && pod.status?.podIP === anchor.address, 'CNPG primary changed during transport binding');
-    };
+    const check = () => this.checkDatabasePrimary(args);
     await check();
     const f = await this.portForward([...args, 'pod/' + anchor.name], 5432);
     try {
@@ -289,10 +289,46 @@ export class KubernetesCapacity {
       // A caller supplies credentials, never the destination. Only the owned
       // API-authenticated forward to the verified Pod/UID becomes a SQL endpoint.
       url.hostname = '127.0.0.1'; url.port = endpoint.port;
-      this.databaseForward = f;
+      this.databaseForward = f; this.databaseForwardArgs = args; this.databaseForwardStarted = Date.now();
       this.evidence.controllerTransport = { context: this.config.context, namespace: this.config.databaseCluster.namespace, pod: anchor.name, uid: anchor.uid, address: anchor.address, localHost: '127.0.0.1', remotePort: 5432 };
       return url.toString();
     } catch (error) { f.stop(); throw error; }
+  }
+  private async checkDatabasePrimary(args: string[]) {
+    const anchor = this.databasePrimary!;
+    const pod = JSON.parse(await this.execute([...args, 'get', 'pod', anchor.name, '-o', 'json']));
+    need(pod.metadata?.uid === anchor.uid && pod.status?.podIP === anchor.address, 'CNPG primary changed during transport binding');
+  }
+  /**
+   * Replace the database forward between samples. The forward runs through the
+   * Kubernetes API (Connect Gateway for production), which ends long-lived
+   * streams after roughly half an hour; a run takes hours. A dead forward is
+   * replaced at once. An aged one is replaced only when no other sample is
+   * using it, because replacing it drops every open SQL session. The
+   * replacement binds the same local port, so the controller's pooled clients
+   * reconnect to the same URL, and it must reach the same verified primary.
+   */
+  refreshDatabaseTransport(options: { idle: boolean; maxAgeMs?: number }): Promise<void> {
+    if (this.databaseRefresh) return this.databaseRefresh;
+    const current = this.databaseForward, args = this.databaseForwardArgs;
+    if (!current || !args) return Promise.resolve();
+    const dead = current.alive?.() === false, aged = Date.now() - this.databaseForwardStarted >= (options.maxAgeMs ?? 15 * 60_000);
+    if (!dead && !(aged && options.idle)) return Promise.resolve();
+    const run = this.acquire(async () => {
+      const port = Number(new URL(current.url).port);
+      // Keep the stopped forward until a replacement is verified, so a failed
+      // replacement still fails assertTransportAlive and the next refresh retries.
+      current.stop();
+      await this.checkDatabasePrimary(args);
+      const f = await this.portForward([...args, 'pod/' + this.databasePrimary!.name], 5432, port);
+      try {
+        need(new URL(f.url).port === String(port), 'Database forward moved to another local port');
+        await this.checkDatabasePrimary(args);
+      } catch (error) { f.stop(); throw error; }
+      this.databaseForward = f; this.databaseForwardStarted = Date.now();
+    });
+    this.databaseRefresh = run.finally(() => { this.databaseRefresh = undefined; });
+    return this.databaseRefresh;
   }
   /**
    * Fail fast, with a readable reason, when a long-lived forward has died. The

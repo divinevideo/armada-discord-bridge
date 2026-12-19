@@ -688,3 +688,74 @@ for (const failure of ['unreadable', 'replaced'] as const) {
     expect(deletes[0]).toContain('/pods/healthy');
   });
 }
+
+test('a forward can be pinned to a local port so a replacement keeps the same endpoint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-forward-port-'));
+  let f: Awaited<ReturnType<typeof forward>> | undefined;
+  try {
+    const script = join(dir, 'kubectl');
+    await writeFile(script, `#!/usr/bin/env bun\nconst [local, remote] = process.argv.at(-1)!.split(':');\nconsole.log("Forwarding from 127.0.0.1:" + (local || "40000") + " -> " + remote);\nsetInterval(() => {}, 1000);\n`);
+    await chmod(script, 0o755);
+    f = await forward([script, 'pod/synthetic'], 5432, 15499);
+    expect(f.url).toBe('ws://127.0.0.1:15499');
+  } finally { f?.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('the database forward is replaced on the same local port when it dies or ages out between samples', async () => {
+  const m = { ...fullMatrix, ...matrix } as any;
+  const relay = benchmarkPod(config, m, 'capacity-synthetic-1').spec.containers[0];
+  const storage = { metadata: { labels: { 'divine.video/capacity-benchmark': 'true' } }, status: { phase: 'Bound' }, spec: { volumeName: 'synthetic-benchmark-pv', storageClassName: 'synthetic-rwo', volumeMode: 'Filesystem', accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '20Gi' } } } };
+  let primaryUID = 'synthetic-primary-uid';
+  const execute = async (args: string[]) => {
+    if (args.includes('deployment')) return JSON.stringify({ spec: { template: { spec: { containers: [relay] } } } });
+    if (args.includes('pvc')) return JSON.stringify(args.includes('capacity-data') ? storage : { ...storage, spec: { ...storage.spec, volumeName: 'synthetic-production-pv' } });
+    if (args.includes('namespace')) return JSON.stringify({ metadata: { name: config.namespace, labels: { 'divine.video/capacity-benchmark': 'true' } } });
+    if (args.includes('networkpolicies')) return JSON.stringify({ items: [{ spec: { podSelector: {}, policyTypes: ['Ingress'] } }] });
+    if (args.includes('cluster')) return JSON.stringify({ spec: { imageName: 'registry.example/postgresql:18.1-test', resources: { limits: { cpu: '2', memory: '8Gi' } } }, status: { currentPrimary: 'synthetic-postgres-primary' } });
+    if (args.includes('pod')) return JSON.stringify({ metadata: { uid: primaryUID }, spec: { containers: [{ name: 'postgres', image: 'registry.example/postgresql:18.1-test', resources: { limits: { cpu: '2', memory: '8Gi' } } }] }, status: { podIP: '10.0.0.2' } });
+    return JSON.stringify({ items: [] });
+  };
+  const opened: { localPort?: number; alive: boolean; stopped: boolean }[] = [];
+  let boundPort = 15432;
+  const backend = new KubernetesCapacity(config, m, execute, async (args, port, localPort) => {
+    expect(port).toBe(5432);
+    expect(args.at(-1)).toBe('pod/synthetic-postgres-primary');
+    const record = { localPort, alive: true, stopped: false };
+    opened.push(record);
+    return { url: `ws://127.0.0.1:${boundPort}`, stop: () => { record.stopped = true; record.alive = false; }, alive: () => record.alive };
+  });
+  await backend.prepare();
+  const credentialURL = `postgres://${config.databaseRole}:synthetic-password@unrelated.example/${config.databaseName}`;
+  const bound = await backend.controllerDatabaseURL(credentialURL);
+  expect(opened).toHaveLength(1);
+
+  // A live, young forward is left alone.
+  await backend.refreshDatabaseTransport({ idle: true });
+  expect(opened).toHaveLength(1);
+
+  // A dead forward is replaced on the same local port, so the bound URL keeps working.
+  opened[0].alive = false;
+  await backend.refreshDatabaseTransport({ idle: false });
+  expect(opened).toHaveLength(2);
+  expect(opened[1].localPort).toBe(15432);
+  expect(() => backend.assertTransportAlive()).not.toThrow();
+
+  // An aged forward is recycled only when no other sample is using it.
+  await backend.refreshDatabaseTransport({ idle: false, maxAgeMs: 0 });
+  expect(opened).toHaveLength(2);
+  await backend.refreshDatabaseTransport({ idle: true, maxAgeMs: 0 });
+  expect(opened).toHaveLength(3);
+  expect(opened[1].stopped).toBe(true);
+  expect(opened[2].localPort).toBe(15432);
+
+  // A replacement that lands on another port, or a changed primary, fails closed.
+  boundPort = 15433;
+  opened[2].alive = false;
+  await expect(backend.refreshDatabaseTransport({ idle: true })).rejects.toThrow('Database forward moved');
+  expect(opened[3].stopped).toBe(true);
+  expect(() => backend.assertTransportAlive()).toThrow('database transport exited');
+  boundPort = 15432;
+  primaryUID = 'replacement-primary-uid';
+  await expect(backend.refreshDatabaseTransport({ idle: true })).rejects.toThrow('primary changed');
+  await backend.finish();
+});

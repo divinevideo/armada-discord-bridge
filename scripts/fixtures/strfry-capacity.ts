@@ -405,8 +405,16 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
     }
     let sequence = 0;
     async function effect(id: string) { return Number((await sql!`SELECT count(*) AS count FROM (SELECT event_id FROM moderation.carriers WHERE event_id=${id} UNION ALL SELECT event_id FROM moderation.accepted_control WHERE event_id=${id} UNION ALL SELECT event_id FROM moderation.rekey_events WHERE event_id=${id}) q`)[0].count) > 0; }
-    async function sample(instance: Awaited<ReturnType<typeof start>>, f: ReturnType<typeof capacityFixture>, id: CapacityCaseId, expectedAccept: boolean, event: NostrEvent, inFlight = 1, gate?: ReturnType<typeof rendezvous>, holdLockMs?: number): Promise<CapacitySample> {
+    // Samples that may be using the controller's SQL sessions. An aged database
+    // forward is replaced only when the preparing sample is the only one.
+    let activeSamples = 0;
+    async function sample(...args: Parameters<typeof measureSample>): Promise<CapacitySample> {
+      activeSamples++;
+      try { return await measureSample(...args); } finally { activeSamples--; }
+    }
+    async function measureSample(instance: Awaited<ReturnType<typeof start>>, f: ReturnType<typeof capacityFixture>, id: CapacityCaseId, expectedAccept: boolean, event: NostrEvent, inFlight = 1, gate?: ReturnType<typeof rendezvous>, holdLockMs?: number): Promise<CapacitySample> {
       const prepare = async () => {
+        await kube?.refreshDatabaseTransport({ idle: activeSamples === 1 });
         kube?.assertTransportAlive();
         await sql!`UPDATE moderation.community_policy SET payload=jsonb_set(payload,'{validUntil}',${sql!.json(Date.now()+120000)}) WHERE community_id=${f.policy.communityId}`;
         const measuredPolicy = await store.getPolicy(f.policy.communityId);
