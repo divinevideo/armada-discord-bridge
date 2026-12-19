@@ -396,8 +396,10 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
       const port = (await docker("port", name, "7777/tcp")).split(":").at(-1);
       relayUrl = `ws://127.0.0.1:${port}`;
       }
-      const port = new URL(relayUrl).port;
-      await ready(port);
+      return connect(name, relayUrl);
+    }
+    async function connect(name: string, relayUrl: string) {
+      await ready(new URL(relayUrl).port);
       const publisher = await socket(relayUrl), subscriber = await socket(relayUrl); sockets.push(publisher.ws, subscriber.ws);
       const subscription = crypto.randomUUID(); subscriber.ws.send(JSON.stringify(["REQ", subscription, { kinds: [1059] }]));
       await until(() => subscriber.messages.some((m) => m[0] === "EOSE" && m[1] === subscription) ? true : undefined, 5000);
@@ -494,6 +496,10 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
             if (instance) { instance.publisher.ws.close(); instance.subscriber.ws.close(); await removeRelay(instance.name); }
             instance = await start(entry.id);
           }
+          // Between history points no sample holds this relay's sockets, so a
+          // forward the Kubernetes API has cut, or is about to, can be replaced.
+          const refreshedUrl = kube ? await kube.refreshRelayTransport(instance.name) : undefined;
+          if (refreshedUrl) { instance.publisher.ws.close(); instance.subscriber.ws.close(); instance = await connect(instance.name, refreshedUrl); }
           let beforeRestart: NostrEvent | undefined;
           if (entry.id === "warm" || entry.id === "restart") { beforeRestart = f.message(sequence++); const warm = await sample(instance, f, entry.id, count > 0, beforeRestart); entry.samples.push(warm); }
           if (entry.id === "restart") { instance.publisher.ws.close(); instance.subscriber.ws.close(); const restartedUrl = kube ? await kube.restart(instance.name) : (await docker("restart", instance.name), `ws://127.0.0.1:${(await docker("port", instance.name, "7777/tcp")).split(":").at(-1)}`); const port = new URL(restartedUrl).port; await ready(port); const publisher = await socket(`ws://127.0.0.1:${port}`), subscriber = await socket(`ws://127.0.0.1:${port}`); sockets.push(publisher.ws, subscriber.ws); subscriber.ws.send(JSON.stringify(["REQ", "after-restart", { kinds: [1059] }])); await until(() => subscriber.messages.some((m) => m[0] === "EOSE") ? true : undefined, 5000); instance = { name: instance.name, publisher, subscriber }; if (count > 0 && beforeRestart && !await publisher.query(beforeRestart.id)) throw new SafeDiagnostic("Accepted carrier lost across actual relay restart"); }

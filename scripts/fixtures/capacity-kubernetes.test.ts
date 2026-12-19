@@ -759,3 +759,43 @@ test('the database forward is replaced on the same local port when it dies or ag
   await expect(backend.refreshDatabaseTransport({ idle: true })).rejects.toThrow('primary changed');
   await backend.finish();
 });
+
+test('a relay forward is replaced on the same local port when it dies or ages out', async () => {
+  const opened: { args: string[]; localPort?: number; alive: boolean; stopped: boolean }[] = [];
+  let podUID = 'owned-relay-uid', boundPort = 17777;
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, async args => JSON.stringify({ metadata: { uid: args.includes('capacity-synthetic-1') ? podUID : 'other' } }), async (args, port, localPort) => {
+    expect(port).toBeUndefined();
+    const record = { args, localPort, alive: true, stopped: false };
+    opened.push(record);
+    return { url: `ws://127.0.0.1:${boundPort}`, stop: () => { record.stopped = true; record.alive = false; }, alive: () => record.alive };
+  });
+  const first = { url: 'ws://127.0.0.1:17777', stop() { this.stopped = true; }, alive: () => firstAlive, stopped: false };
+  let firstAlive = true;
+  (backend as any).pods.set('capacity-synthetic-1', { uid: 'owned-relay-uid', forward: first, forwardStarted: Date.now() });
+
+  // A live, young forward is left alone.
+  expect(await backend.refreshRelayTransport('capacity-synthetic-1')).toBeUndefined();
+  expect(opened).toHaveLength(0);
+
+  // A dead one is replaced on the same local port and reported with its URL.
+  firstAlive = false;
+  expect(await backend.refreshRelayTransport('capacity-synthetic-1')).toBe('ws://127.0.0.1:17777');
+  expect(opened).toHaveLength(1);
+  expect(opened[0].localPort).toBe(17777);
+  expect(opened[0].args.at(-1)).toBe('pod/capacity-synthetic-1');
+  expect(() => backend.assertTransportAlive()).not.toThrow();
+
+  // An aged one is replaced too, and the old forward is stopped first.
+  expect(await backend.refreshRelayTransport('capacity-synthetic-1', 0)).toBe('ws://127.0.0.1:17777');
+  expect(opened).toHaveLength(2);
+  expect(opened[0].stopped).toBe(true);
+
+  // A replacement on another port, or a replaced Pod, fails closed and stays dead.
+  boundPort = 17778;
+  await expect(backend.refreshRelayTransport('capacity-synthetic-1', 0)).rejects.toThrow('Relay forward moved');
+  expect(opened[2].stopped).toBe(true);
+  expect(() => backend.assertTransportAlive()).toThrow('relay transport exited');
+  boundPort = 17777; podUID = 'replacement-uid';
+  await expect(backend.refreshRelayTransport('capacity-synthetic-1')).rejects.toThrow('ownership');
+  await expect(backend.refreshRelayTransport('not-owned')).rejects.toThrow('not created by this measurement');
+});

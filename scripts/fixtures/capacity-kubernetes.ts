@@ -236,7 +236,7 @@ export class KubernetesCapacity {
   private databaseForwardStarted = 0;
   private databaseRefresh?: Promise<void>;
   private closed = false;
-  private pods = new Map<string, { uid: string; forward?: Forward }>();
+  private pods = new Map<string, { uid: string; forward?: Forward; forwardStarted?: number }>();
   constructor(c: unknown, private matrix: CapacityMatrix, private execute: Run = capacityCommand, private portForward: (args: string[], remotePort?: number, localPort?: number) => Promise<Forward> = forward) { this.config = destinationConfig(c); }
   private args() { return ['kubectl', `--context=${this.config.context}`, '--request-timeout=30s', '-n', this.config.namespace]; }
   private async json(args: string[]) { return JSON.parse(await this.execute([...this.args(), ...args, '-o', 'json'])); }
@@ -442,7 +442,7 @@ export class KubernetesCapacity {
       await this.upload(name, '/capacity/entrypoint.sh', '#!/bin/sh\nexport MODERATION_CAPACITY_CONTRACT_FILE=/capacity/contract.json\nexec /usr/local/bin/relay-policy\n', true);
     }
     await this.upload(name, '/capacity/ready', 'ready\n');
-    const f = await this.portForward([...this.args(), 'pod/' + name]); this.pods.get(name)!.forward = f;
+    const f = await this.portForward([...this.args(), 'pod/' + name]); this.trackRelayForward(name, f);
     return f.url;
   }
   async logs(name: string) { await this.owned(name); return destinationTimingLog(await this.execute([...this.args(), 'logs', name, '-c', 'relay'])); }
@@ -453,8 +453,39 @@ export class KubernetesCapacity {
     this.pods.get(name)?.forward?.stop();
     const before = await this.owned(name), count = before.status?.containerStatuses?.[0]?.restartCount ?? 0;
     await this.execute([...this.args(), 'exec', name, '-c', 'relay', '--', 'sh', '-c', 'kill -TERM 1']).catch(() => {});
-    for (let n = 0; n < attempts; n++) { const pod = await this.owned(name); if ((pod.status?.containerStatuses?.[0]?.restartCount ?? 0) > count && pod.status?.containerStatuses?.[0]?.state?.running) { const f = await this.portForward([...this.args(), 'pod/' + name]); this.pods.get(name)!.forward = f; return f.url; } await Bun.sleep(intervalMs); }
+    for (let n = 0; n < attempts; n++) { const pod = await this.owned(name); if ((pod.status?.containerStatuses?.[0]?.restartCount ?? 0) > count && pod.status?.containerStatuses?.[0]?.state?.running) { const f = await this.portForward([...this.args(), 'pod/' + name]); this.trackRelayForward(name, f); return f.url; } await Bun.sleep(intervalMs); }
     throw new SafeDiagnostic('Benchmark container did not restart with retained data');
+  }
+  private trackRelayForward(name: string, f: Forward) { const record = this.pods.get(name)!; record.forward = f; record.forwardStarted = Date.now(); }
+  /**
+   * Replace a relay forward that has exited or is old enough that the
+   * Kubernetes API (Connect Gateway for production) is about to end it; the
+   * gateway cuts these streams after about 30 minutes, and most cases reuse
+   * one relay for longer. The caller must hold no open sample on it: the
+   * replacement drops its WebSockets. The new forward binds the same local
+   * port and must reach the same owned Pod UID. Resolves with the URL to
+   * reconnect to, or undefined when the forward was left alone.
+   */
+  refreshRelayTransport(name: string, maxAgeMs = 15 * 60_000): Promise<string | undefined> {
+    return this.acquire(async () => {
+      const record = this.pods.get(name); need(record, 'Pod was not created by this measurement');
+      const current = record.forward;
+      if (!current) return undefined;
+      const dead = current.alive?.() === false, aged = Date.now() - (record.forwardStarted ?? 0) >= maxAgeMs;
+      if (!dead && !aged) return undefined;
+      const port = new URL(current.url).port;
+      // The stopped forward stays recorded until a verified replacement exists,
+      // so a failed replacement still fails assertTransportAlive.
+      current.stop();
+      await this.owned(name);
+      const f = await this.portForward([...this.args(), 'pod/' + name], undefined, Number(port));
+      try {
+        need(new URL(f.url).port === port, 'Relay forward moved to another local port');
+        await this.owned(name);
+      } catch (error) { f.stop(); throw error; }
+      this.trackRelayForward(name, f);
+      return f.url;
+    });
   }
   private removals = new Map<string, Promise<void>>();
   /**
