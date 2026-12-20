@@ -14,17 +14,8 @@ export interface ContractChoices {
   controllerReview: { reviewer: string; reference: string };
 }
 /** The cache working sets a run's matrix asked for; the run records only the matrix hash. */
-export interface CalibrationMatrix { historyPoints: number[]; cacheEntryWorkingSet: number; cacheByteWorkingSet: number; [key: string]: unknown }
+export interface CalibrationMatrix { cacheEntryWorkingSet: number; cacheByteWorkingSet: number; [key: string]: unknown }
 
-/**
- * The fewest history entries a replay under this pause accepts across its cache
- * case. A replay sends with one in flight, so a point is admitted while
- * count + 1 < pause, and its bracketing converges on pause - 2. Each accepted
- * point is a separate room in the relay's cache, so the sum is what it held.
- */
-export function replayCacheLowerBound(historyPoints: number[], pause: number): number {
-  return [...new Set([...historyPoints.filter(count => count > 0 && count + 1 < pause), pause - 2])].reduce((sum, count) => sum + count, 0);
-}
 export type ReviewedCapacityContract = PublicCapacityContract & {
   attestation: {
     rawReportHash: string; controllerReview: ContractChoices['controllerReview'];
@@ -116,9 +107,6 @@ export function buildCapacityContract(raw: CapacityMeasurementReport, observatio
   // cases test a cache holding at least one full room, not eviction.
   need(matrix.cacheEntryWorkingSet >= historyCount, `cache entry working set ${matrix.cacheEntryWorkingSet} is below the history maximum ${historyCount}`);
   need(matrix.cacheByteWorkingSet >= highestBytes, `cache byte working set ${matrix.cacheByteWorkingSet} is below the history byte maximum ${highestBytes}`);
-  // The replay must also hold one full room, or its cache cases stay unsupported.
-  const replay = replayCacheLowerBound(matrix.historyPoints, pause);
-  need(replay > historyCount, `a replay at pause ${pause} holds ${replay} history entries, not more than the history maximum ${historyCount}; choose a higher pause`);
   const highest = (key: 'historyBytes' | 'rekeyCount' | 'streamCount' | 'innerAdmissionMs' | 'wallMs') => Math.max(...within.map(s => s[key] as number));
   const measurement: CapacityMeasurementReport = { ...raw, provenance: { destinationMatched: true, controllerModelVerified: true } };
   const contract: ReviewedCapacityContract = {

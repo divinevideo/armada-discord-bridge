@@ -4,7 +4,7 @@ import { expect, test } from 'bun:test';
 import { REQUIRED_CAPACITY_CASES, capacityReportHash, validateCapacityContract } from '../../packages/moderation/src/capacityContract';
 import type { CapacityMeasurementReport, CapacitySample } from '../../packages/moderation/src/capacityContract';
 import { createHash } from 'node:crypto';
-import { buildCapacityContract, contractOutputGuard, destinationMismatches, parseContractArguments, replayCacheLowerBound } from './capacity-contract';
+import { buildCapacityContract, contractOutputGuard, destinationMismatches, parseContractArguments } from './capacity-contract';
 
 const sourceSha = '1'.repeat(40), harnessSha = '2'.repeat(40), digest = 'sha256:' + '3'.repeat(64);
 const image = 'registry.example/relay@' + digest;
@@ -104,8 +104,8 @@ test('the cache cases must have held at least one full room, from the matrix the
   byteReport.matrixHash = createHash('sha256').update(JSON.stringify(thin)).digest('hex');
   const thinObservations = observations() as any; thinObservations.measurement.matrixHash = byteReport.matrixHash;
   expect(() => buildCapacityContract(byteReport, thinObservations, thin, choices)).toThrow('cache byte working set 47999 is below the history byte maximum 48000');
-  // At pause 17 a replay of points 0, 1, 16, 48, 64 accepts only 1 and 15: 16 entries, not more than 30.
-  expect(() => buildCapacityContract(rawReport(), observations(), matrix, { ...choices, pauseHistoryCount: 17, warningHistoryCount: 10 })).toThrow('a replay at pause 17 holds 16 history entries, not more than the history maximum 30');
+  // A low pause is the operator's choice; the replay no longer imposes a floor.
+  expect(validateCapacityContract(buildCapacityContract(rawReport(), observations(), matrix, { ...choices, pauseHistoryCount: 17, warningHistoryCount: 10 }), identity).thresholds.pauseHistoryCount).toBe(17);
 });
 
 test('readbacks missing on both sides are a mismatch, not a match', () => {
@@ -125,28 +125,21 @@ test('the contract is written only to an absolute path outside the checkout, fro
   expect(() => parseContractArguments(argv.slice(1))).toThrow('usage');
 });
 
-import { capacityFixture, cacheWorkingSets } from './strfry-capacity';
+import { cachePressureReached } from './strfry-capacity';
 import destinationMatrix from './capacity-matrix-destination.json';
-test('a replay holds one full room in its cache cases for every pause the builder can offer', () => {
-  const reserve = 8, inFlight = 4;
-  const bytes = new Map<number, number>(), sized = (count: number) => { if (!bytes.has(count)) bytes.set(count, capacityFixture(count, { large: true, startedAt: Date.UTC(2026, 11, 19, 12) }).historyBytes); return bytes.get(count)!; };
-  let offered = 0;
-  for (let pause = 16; pause + reserve + inFlight + 1 < 64; pause++) {
-    const historyMaximum = pause + reserve + inFlight + 1;
-    if (replayCacheLowerBound(destinationMatrix.historyPoints, pause) <= historyMaximum) continue;
-    offered++;
-    const contract = { maxima: { historyCount: historyMaximum, historyBytes: sized(historyMaximum) } } as any;
-    const target = cacheWorkingSets(destinationMatrix as any, contract);
-    // A replay sends with one in flight, so a point is admitted while count + 1 < pause. The
-    // bracketing then converges on pause - 2. These accepted points are a lower bound on its sum.
-    const accepted = [...new Set([...destinationMatrix.historyPoints.filter(count => count > 0 && count + 1 < pause), pause - 2])];
-    expect(accepted.reduce((sum, count) => sum + count, 0)).toBeGreaterThan(target.entries);
-    expect(accepted.reduce((sum, count) => sum + sized(count), 0)).toBeGreaterThan(target.bytes);
-  }
-  expect(offered).toBeGreaterThan(25);
-  // Calibration has no contract and uses the matrix as written.
-  expect(cacheWorkingSets(destinationMatrix as any, undefined)).toEqual({ entries: destinationMatrix.cacheEntryWorkingSet, bytes: destinationMatrix.cacheByteWorkingSet });
-}, 60_000); // Builds and signs the real large fixture at every history size.
+test('calibration sums one relay\'s cache; a replay only shows admission up to the largest room it admits', () => {
+  const points = [{ count: 1, bytes: 17000 }, { count: 16, bytes: 270000 }, { count: 48, bytes: 810000 }];
+  // Calibration keeps one relay per case, so the accepted points are what its cache held.
+  expect(cachePressureReached('entries', points, destinationMatrix as any, undefined)).toBe(true);
+  expect(cachePressureReached('bytes', points, destinationMatrix as any, undefined)).toBe(false);
+  expect(cachePressureReached('bytes', [...points, { count: 60, bytes: 1100000 }], destinationMatrix as any, undefined)).toBe(true);
+  // A replay starts a fresh relay at every point, so no sum was ever held. It is measured
+  // once it admitted pause - 2, the largest room ordinary chat reaches under the contract.
+  const contract = { thresholds: { pauseHistoryCount: 40 } } as any;
+  expect(cachePressureReached('entries', points, destinationMatrix as any, contract)).toBe(true);
+  expect(cachePressureReached('bytes', [{ count: 1, bytes: 1 }, { count: 37, bytes: 600000 }], destinationMatrix as any, contract)).toBe(false);
+  expect(cachePressureReached('bytes', [{ count: 38, bytes: 640000 }], destinationMatrix as any, contract)).toBe(true);
+});
 
 test('readbacks from another run are refused', () => {
   const o = observations() as any; o.measurement = { startedAt: 999, matrixHash };

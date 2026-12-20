@@ -720,17 +720,19 @@ relay's cache limit of 4096 entries and 16 MiB. A cache case counts history only
 from samples the relay accepted, and admission refuses a room long before 4096
 events: the 2026-12-19 production run first refused at 61. A 4096-entry working
 set can never be reached there, and with one community mapped the deployed cache
-never fills or evicts. The cases therefore show admission with a cache holding at
-least one full room. Calibration must exceed the matrix's 64 entries and 2 MiB.
-A replay pauses rooms early, so it must exceed one full room at the contract's
-`maxima.historyCount` and `maxima.historyBytes` instead. The history points are
-dense below 64 so that both hold. The largest fixture control event is about
-16.9 KB, measured: control editions are NIP-44 encrypted once. The contract
-builder enforces the rule. It refuses a contract whose maxima exceed the matrix's
-working sets, and a pause whose replay cannot exceed the history maximum. It
-records both working sets with `communities: 1`. Before mapping more communities,
-raise both working sets to the per-room bound times their number and calibrate
-again. The disposable Docker matrix keeps the larger working set.
+never fills or evicts. Calibration keeps one relay per case, so the history it
+accepted across points is what that relay's cache held; it must exceed the
+matrix's 64 entries and 2 MiB, at least one full room. The largest fixture control
+event is about 16.9 KB, measured: control editions are NIP-44 encrypted once. A
+replay starts a fresh relay at every point, so its cache never holds that sum.
+Its cache cases show only admission up to `pause - 2`, the largest room ordinary
+chat reaches under the contract, and count as measured once that is admitted.
+The contract builder refuses a contract whose maxima exceed the matrix's working
+sets, and records both with `communities: 1`. Nothing in production reads that
+field or limits the number of mapped communities, so this condition is a process
+control: before mapping more communities, raise both working sets to the per-room
+bound times their number and calibrate again. The disposable Docker matrix keeps
+the larger working set.
 
 Supply `CAPACITY_DATABASE_URL` using approved private credential tooling, without
 printing it or storing it in the metadata JSON. Only its credentials, database
@@ -802,18 +804,24 @@ so 30 seconds tolerates several missed observations. The output must be an
 absolute path outside this public checkout. It is written once with mode 0600 and
 never overwritten.
 
-The calibration fixture rotates the room key once, so a contract allows one
-recorded rekey. Nothing deletes `moderation.rekey_events`, so a second root
-rotation in a room is refused until a calibration that measures more rekeys
-supplies a new contract.
+The calibration fixture stores one rekey event per room, so a contract allows one
+recorded rekey event. Production counts events, not rotations, and a root
+rotation sends one event per 120 key recipients. A room can therefore complete
+one rotation for at most 120 recipients. A larger first rotation, or any second
+rotation, stops part way, leaves the rekey pending and closes chat until an
+operator intervenes. Nothing deletes `moderation.rekey_events`, so this lasts until
+a calibration that measures more rekey events supplies a new contract. Check the
+room's key recipient count before opening it.
 
 Streams are bounded the same way. A room holds a control, a rekey and a guestbook
 stream per held root, plus one chat stream per public channel per held root:
-`3R + C*R` for `R` roots and `C` public channels. The matrix's 32 channels measure
-up to about 34 streams. With one root that allows 31 public channels; after the
-one permitted rekey, 14. Above `maxima.streamCount` the room pauses and stays
-paused until a new calibration. Check the mapped community's public channel count
-against this before opening rooms.
+`3R + C*R` for `R` roots and `C` public channels. The fixture adds one chat stream
+per history event up to the matrix's 32 channels, so the contract's
+`maxima.streamCount` depends on its history maximum: about 34 once that maximum is
+32 or more, and less below it. Read it from the built contract, then check the
+mapped community's public channel count: `C <= maxima.streamCount / R - 3`. With 34
+and one root that is 31 channels; after the one permitted rotation, 14. Above
+`maxima.streamCount` the room pauses and stays paused until a new calibration.
 
 A contract is bound to the image source it was measured on. Keep the deployed
 images unchanged from calibration until the contract is installed; a rebuild from
