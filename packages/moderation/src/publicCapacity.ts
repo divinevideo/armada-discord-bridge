@@ -26,11 +26,17 @@ export type PublicCapacityLimits = Pick<PublicCapacityContract, "maxima" | "thre
  * at 160; neither recorded an unsafe effect or a late database write. The
  * ceiling of 53 sits below 61, and pause + reserve + in-flight stays below the
  * ceiling, so an authorized moderation burst still fits after a room pauses.
- * The other maxima are the highest passing values at or below that ceiling.
+ * The other maxima are the highest passing values at or below that ceiling,
+ * except streamCount. The calibrations only reached 18 streams, and a room
+ * holds 3 + C streams per held root for C public channels, so 18 would pause
+ * a room at its sixteenth public channel. At equal history, run e admitted no
+ * slower at 18 streams than at 3 or 7, and the admission path reads streams
+ * only by pubkey and as one count. streamCount is therefore an unmeasured
+ * allowance of 64: 29 public channels through the one permitted rotation.
  * A mounted contract that validates still replaces these.
  */
 export const BUILT_IN_CAPACITY_LIMITS: PublicCapacityLimits = Object.freeze({
-  maxima: Object.freeze({ historyCount: 53, historyBytes: 250_000, rekeyCount: 1, streamCount: 18, inFlight: 4, innerAdmissionMs: 1499 }),
+  maxima: Object.freeze({ historyCount: 53, historyBytes: 250_000, rekeyCount: 1, streamCount: 64, inFlight: 4, innerAdmissionMs: 1499 }),
   thresholds: Object.freeze({ warningHistoryCount: 32, pauseHistoryCount: 40, urgentReserve: 8 }),
   maxSampleAgeMs: 30_000,
 });

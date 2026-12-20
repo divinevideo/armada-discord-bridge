@@ -28,3 +28,12 @@ test("the built-in limits pause a room below the first measured admission failur
   expect(evaluatePublicCapacity(sample(2, { streamCount: limits.maxima.streamCount + 1 }), limits, Date.now()).state).toBe("paused");
   expect(evaluatePublicCapacity(sample(2, { observedAt: Date.now() - limits.maxSampleAgeMs - 1 }), limits, Date.now()).state).toBe("unknown");
 });
+
+test("the built-in limits keep a room with 29 public channels open through its one permitted rotation", () => {
+  const limits = BUILT_IN_CAPACITY_LIMITS;
+  // A room holds 3 + C streams per held root (control, rekey, guestbook, one chat per public channel).
+  const streams = (channels: number, roots: number) => (3 + channels) * roots;
+  expect(limits.maxima.rekeyCount).toBe(1);
+  expect(evaluatePublicCapacity(sample(2, { streamCount: streams(29, 2) }), limits, Date.now()).state).toBe("normal");
+  expect(evaluatePublicCapacity(sample(2, { streamCount: streams(30, 2) }), limits, Date.now()).state).toBe("paused");
+});
