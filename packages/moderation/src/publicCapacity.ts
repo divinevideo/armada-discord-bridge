@@ -15,7 +15,26 @@ export const CAPACITY_REFUSAL = "rate-limited: room is at capacity, try again la
 export class CapacityRefusal extends Error {}
 const unknown = (reasonCode: string): PublicCapacityState => ({ state: "unknown", reasonCode, remainingBudget: 0 });
 const SETUP_KINDS = new Set([VSK_METADATA, VSK_CHANNEL, VSK_ROLE, VSK_GRANT, VSK_INVITE_REGISTRY]);
-export function evaluatePublicCapacity(snapshot: PublicCapacitySnapshot, contract: PublicCapacityContract | undefined, now: number): PublicCapacityState {
+/** The only parts of a contract the capacity gate reads. */
+export type PublicCapacityLimits = Pick<PublicCapacityContract, "maxima" | "thresholds" | "maxSampleAgeMs">;
+/**
+ * Limits that apply when no measured contract is mounted. Requiring a fresh
+ * per-image calibration before any public chat meant every deploy closed every
+ * room, so these are fixed from the 2026-12-19/20 gke-production calibrations
+ * (runs e and f, relay 250m/256Mi requests, PostgreSQL 18.1 at 2 CPU / 8 GiB).
+ * Run e first failed admission at 61 history events on a cold relay and run f
+ * at 160; neither recorded an unsafe effect or a late database write. The
+ * ceiling of 53 sits below 61, and pause + reserve + in-flight stays below the
+ * ceiling, so an authorized moderation burst still fits after a room pauses.
+ * The other maxima are the highest passing values at or below that ceiling.
+ * A mounted contract that validates still replaces these.
+ */
+export const BUILT_IN_CAPACITY_LIMITS: PublicCapacityLimits = Object.freeze({
+  maxima: Object.freeze({ historyCount: 53, historyBytes: 250_000, rekeyCount: 1, streamCount: 18, inFlight: 4, innerAdmissionMs: 1499 }),
+  thresholds: Object.freeze({ warningHistoryCount: 32, pauseHistoryCount: 40, urgentReserve: 8 }),
+  maxSampleAgeMs: 30_000,
+});
+export function evaluatePublicCapacity(snapshot: PublicCapacitySnapshot, contract: PublicCapacityLimits | undefined, now: number): PublicCapacityState {
   if (!contract) return unknown("capacity_contract_required");
   if (![now, snapshot.observedAt, snapshot.historyCount, snapshot.historyBytes, snapshot.rekeyCount, snapshot.streamCount, snapshot.inFlight].every(v => Number.isSafeInteger(v) && v >= 0) || (snapshot.innerAdmissionMs !== undefined && (!Number.isFinite(snapshot.innerAdmissionMs) || snapshot.innerAdmissionMs < 0))) return unknown("capacity_sample_invalid");
   if (now < snapshot.observedAt || now - snapshot.observedAt > contract.maxSampleAgeMs) return unknown("capacity_sample_stale");
@@ -25,10 +44,10 @@ export function evaluatePublicCapacity(snapshot: PublicCapacitySnapshot, contrac
 }
 export function assertPublicChatAllowed(state: PublicCapacityState): void { if (!["normal", "warning"].includes(state.state)) throw new CapacityRefusal("Public capacity unavailable"); }
 function canonical(value: unknown): string { if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`; if (value && typeof value === "object") return `{${Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + canonical((value as any)[k])).join(",")}}`; return JSON.stringify(value); }
-export function loadPublicCapacity(env: Record<string, string | undefined> = process.env) {
-  let communities = new Map<string, string>(), contract: PublicCapacityContract | undefined;
+export function loadPublicCapacity(env: Record<string, string | undefined> = process.env): { communities: Map<string, string>; contract: PublicCapacityLimits | undefined } {
+  let communities = new Map<string, string>(), contract: PublicCapacityLimits | undefined = BUILT_IN_CAPACITY_LIMITS;
   try { communities = new Map(Object.entries(JSON.parse(env.MODERATION_COMMUNITY_ORGS ?? "null"))); if (!communities.size || [...communities].some(([id, org]) => !/^[0-9a-f]{64}$/.test(id) || typeof org !== "string" || !org)) throw Error(); } catch { communities = new Map(); }
-  try { if (env.MODERATION_CAPACITY_CONTRACT_FILE) contract = validateCapacityContract(JSON.parse(readFileSync(env.MODERATION_CAPACITY_CONTRACT_FILE, "utf8")), { sourceSha: env.MODERATION_SOURCE_SHA ?? "", platform: `${process.platform}/${process.arch === "x64" ? "amd64" : process.arch}` }); } catch { /* Invalid/missing evidence blocks public mutation, never startup/read recovery. */ }
+  try { if (env.MODERATION_CAPACITY_CONTRACT_FILE) contract = validateCapacityContract(JSON.parse(readFileSync(env.MODERATION_CAPACITY_CONTRACT_FILE, "utf8")), { sourceSha: env.MODERATION_SOURCE_SHA ?? "", platform: `${process.platform}/${process.arch === "x64" ? "amd64" : process.arch}` }); } catch { /* An unreadable or invalid file keeps the built-in limits; it never blocks startup or read recovery. */ }
   return { communities, contract };
 }
 function historyUsage(controls: CommunityPolicy["controlEvents"], rekeys: CommunityPolicy["controlEvents"]) {
@@ -45,7 +64,7 @@ export async function currentCapacitySnapshot(tx: postgres.TransactionSql, polic
 }
 export class PublicCapacityStore {
   readonly contractHash: string | null;
-  constructor(private readonly sql: postgres.Sql, readonly contract: PublicCapacityContract | undefined) { this.contractHash = contract ? createHash("sha256").update(canonical(contract)).digest("hex") : null; }
+  constructor(private readonly sql: postgres.Sql, readonly contract: PublicCapacityLimits | undefined) { this.contractHash = contract ? createHash("sha256").update(canonical(contract)).digest("hex") : null; }
   private async observeTx(tx: postgres.TransactionSql, snapshot: PublicCapacitySnapshot): Promise<PublicCapacityState> {
     const [prior] = await tx`SELECT * FROM moderation.public_capacity_state WHERE org_id = ${snapshot.orgId} AND community_id = ${snapshot.communityId}`;
     let next = evaluatePublicCapacity(snapshot, this.contract, Date.now());

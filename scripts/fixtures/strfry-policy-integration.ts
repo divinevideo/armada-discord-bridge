@@ -9,7 +9,7 @@ import { relayFixture } from "./relay-events";
 import { moderationFixture } from "./moderation-events";
 import { exerciseModerationRuntime } from "./moderation-runtime";
 import { capacityCalibrationLauncher } from "./strfry-capacity";
-import { PublicCapacityStore } from "../../packages/moderation/src/publicCapacity";
+import { BUILT_IN_CAPACITY_LIMITS, PublicCapacityStore } from "../../packages/moderation/src/publicCapacity";
 import type { PublicCapacityContract } from "../../packages/moderation/src/capacityContract";
 import { PolicyStore, migrateModeration } from "../../packages/moderation/src/policyStore";
 
@@ -140,7 +140,11 @@ try {
     await store.install({ ...setup.policy, rootEpoch: "0", controlEvents: [], banned: [], validUntil: Date.now() + 60_000 }, [setup.controlStream, setup.guestbookStream], 0);
     calibration.communities.push([setup.community.idHex, "synthetic"]);
     await writeFile(join(directory, "calibration.json"), JSON.stringify(calibration), { mode: 0o644 });
-    await new PublicCapacityStore(sql, undefined).observeCurrent("synthetic", setup.community.idHex);
+    // A deployed worker with no usable contract file observes under the built-in
+    // limits, so the strict relay admits this room's owner setup through the
+    // normal gate. The chat below belongs to a room observed under the synthetic
+    // calibration contract, whose hash differs, so it stays refused.
+    await new PublicCapacityStore(sql, BUILT_IN_CAPACITY_LIMITS).observeCurrent("synthetic", setup.community.idHex);
     const instance = await relay(mode), writer = await connect(instance.url), reader = await connect(instance.url);
     reader.ws.send(JSON.stringify(["REQ", "strict-live", { authors: [fixture.chatKey.pk] }]));
     await waitFor(() => reader.messages.some(m => m[0] === "EOSE") ? true : undefined);
@@ -156,9 +160,10 @@ try {
     }
     assert.equal((await store.getPolicy(setup.community.idHex))!.controlEvents.length, 3);
     const profile = await setup.owner.signer.signEvent({ kind: 0, content: "{}", tags: [], created_at: Math.floor(Date.now() / 1000) });
-    assert.equal(await writer.publish(profile), false);
-    assert.equal((await writer.query([profile.id])).length, 0);
-    console.log(`PASS deployed entrypoint ${mode}: owner setup persisted and read back; ordinary writes remain closed`);
+    // Under the built-in limits the room is open, so an ordinary profile write lands too.
+    assert.equal(await writer.publish(profile), true);
+    assert.equal((await writer.query([profile.id])).length, 1);
+    console.log(`PASS deployed entrypoint ${mode}: owner setup and ordinary writes persisted and read back under the built-in limits`);
     writer.ws.close(); reader.ws.close();
     // These rooms belong to separate relay instances. The later single-room
     // restore must not inherit their policy scope from this shared test DB.
