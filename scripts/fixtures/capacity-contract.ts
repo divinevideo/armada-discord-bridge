@@ -18,7 +18,7 @@ export interface CalibrationMatrix { cacheEntryWorkingSet: number; cacheByteWork
 
 export type ReviewedCapacityContract = PublicCapacityContract & {
   attestation: {
-    rawReportHash: string; controllerReview: ContractChoices['controllerReview'];
+    rawReportHash: string; observationsHash: string; controllerReview: ContractChoices['controllerReview'];
     /** The cache cases held at least one full room, valid only while one community is mapped. */
     cache: { entryWorkingSet: number; byteWorkingSet: number; communities: 1 };
   };
@@ -116,7 +116,7 @@ export function buildCapacityContract(raw: CapacityMeasurementReport, observatio
     thresholds: { warningHistoryCount: warning, pauseHistoryCount: pause, urgentReserve: reserve },
     deadlines: { sqlMs: 1500, pluginMs: 2000, externalMs: 3000, observedMaxMs: highest('wallMs') },
     maxSampleAgeMs: choices.maxSampleAgeMs, measuredAt: raw.finishedAt, measurement,
-    attestation: { rawReportHash: capacityReportHash(raw), controllerReview: { reviewer, reference },
+    attestation: { rawReportHash: capacityReportHash(raw), observationsHash: createHash('sha256').update(canonical(observations)).digest('hex'), controllerReview: { reviewer, reference },
       cache: { entryWorkingSet: matrix.cacheEntryWorkingSet, byteWorkingSet: matrix.cacheByteWorkingSet, communities: 1 } },
   };
   validateCapacityContract(contract, { sourceSha: raw.sourceSha, platform: raw.platform });
@@ -126,14 +126,21 @@ export function buildCapacityContract(raw: CapacityMeasurementReport, observatio
 const USAGE = 'usage: bun scripts/fixtures/capacity-contract.ts measurement-report.json destination-observations.json matrix.json /private/contract.json --pause=N --warning=N --reserve=N [--max-sample-age-ms=30000] --reviewer=NAME --review=https://...';
 const FLAGS = ['pause', 'warning', 'reserve', 'max-sample-age-ms', 'reviewer', 'review'];
 export function parseContractArguments(argv: string[]) {
-  const positional = argv.filter(arg => !arg.startsWith('--')), flags = Object.fromEntries(argv.filter(arg => arg.startsWith('--')).map(arg => { const [key, ...value] = arg.slice(2).split('='); return [key, value.join('=')]; }));
-  // A mistyped flag must not silently fall back to a default.
-  if (Object.keys(flags).some(key => !FLAGS.includes(key))) throw new Error(USAGE);
-  const integer = (name: string, fallback?: number, minimum = 1) => { const value = flags[name] === undefined ? fallback : Number(flags[name]); if (!Number.isSafeInteger(value) || value! < minimum) throw new Error(USAGE); return value!; };
+  const pairs = argv.filter(arg => arg.startsWith('--')).map(arg => { const [key, ...value] = arg.slice(2).split('='); return [key, value.join('=')] as const; });
+  const positional = argv.filter(arg => !arg.startsWith('--')), flags = Object.fromEntries(pairs);
+  // A mistyped or repeated flag must not silently fall back to a default or the last value.
+  if (pairs.some(([key]) => !FLAGS.includes(key)) || new Set(pairs.map(([key]) => key)).size !== pairs.length) throw new Error(USAGE);
+  const integer = (name: string, fallback?: number, minimum = 1, maximum = Number.MAX_SAFE_INTEGER) => {
+    if (flags[name] !== undefined && !/^[0-9]+$/.test(flags[name])) throw new Error(USAGE);
+    const value = flags[name] === undefined ? fallback : Number(flags[name]);
+    if (!Number.isSafeInteger(value) || value! < minimum || value! > maximum) throw new Error(USAGE);
+    return value!;
+  };
   if (positional.length !== 4) throw new Error(USAGE);
   const [report, observations, matrix, output] = positional;
   return { report, observations, matrix, output, choices: {
-    pauseHistoryCount: integer('pause'), warningHistoryCount: integer('warning', undefined, 0), urgentReserve: integer('reserve'), maxSampleAgeMs: integer('max-sample-age-ms', 30000),
+    pauseHistoryCount: integer('pause'), warningHistoryCount: integer('warning', undefined, 0), urgentReserve: integer('reserve'), // The worker observes every 5 s; a minute already tolerates many missed observations.
+    maxSampleAgeMs: integer('max-sample-age-ms', 30000, 1, 60000),
     controllerReview: { reviewer: flags.reviewer ?? '', reference: flags.review ?? '' } } };
 }
 /** The contract embeds the whole run; keep it out of this public checkout, symlinks included. */
@@ -148,5 +155,5 @@ if (import.meta.main) {
   const read = async (path: string) => JSON.parse(await readFile(path, 'utf8'));
   const contract = buildCapacityContract(await read(args.report), await read(args.observations), await read(args.matrix), args.choices);
   await writeFile(args.output, JSON.stringify(contract, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-  console.log(`contract ${args.output}: pause ${contract.thresholds.pauseHistoryCount}, maximum history ${contract.maxima.historyCount}, report ${contract.reportHash}`);
+  console.log(`contract ${args.output}: pause ${contract.thresholds.pauseHistoryCount}, maximum history ${contract.maxima.historyCount}, streams ${contract.maxima.streamCount}, rekey events ${contract.maxima.rekeyCount}, report ${contract.reportHash}`);
 }

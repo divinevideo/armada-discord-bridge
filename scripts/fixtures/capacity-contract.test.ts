@@ -127,18 +127,20 @@ test('the contract is written only to an absolute path outside the checkout, fro
 
 import { cachePressureReached } from './strfry-capacity';
 import destinationMatrix from './capacity-matrix-destination.json';
-test('calibration sums one relay\'s cache; a replay only shows admission up to the largest room it admits', () => {
+test('calibration sums one relay\'s cache; a replay shows admission up to whichever contract bound binds first', () => {
   const points = [{ count: 1, bytes: 17000 }, { count: 16, bytes: 270000 }, { count: 48, bytes: 810000 }];
   // Calibration keeps one relay per case, so the accepted points are what its cache held.
   expect(cachePressureReached('entries', points, destinationMatrix as any, undefined)).toBe(true);
   expect(cachePressureReached('bytes', points, destinationMatrix as any, undefined)).toBe(false);
   expect(cachePressureReached('bytes', [...points, { count: 60, bytes: 1100000 }], destinationMatrix as any, undefined)).toBe(true);
-  // A replay starts a fresh relay at every point, so no sum was ever held. It is measured
-  // once it admitted pause - 2, the largest room ordinary chat reaches under the contract.
-  const contract = { thresholds: { pauseHistoryCount: 40 } } as any;
-  expect(cachePressureReached('entries', points, destinationMatrix as any, contract)).toBe(true);
-  expect(cachePressureReached('bytes', [{ count: 1, bytes: 1 }, { count: 37, bytes: 600000 }], destinationMatrix as any, contract)).toBe(false);
-  expect(cachePressureReached('bytes', [{ count: 38, bytes: 640000 }], destinationMatrix as any, contract)).toBe(true);
+  // A replay starts a fresh relay at every point, so no sum was ever held. Its case is measured
+  // once bracketing has converged on the contract's boundary, whether the history count or the
+  // byte maximum refused first: admission up to it, refusal one past it.
+  const replay = (previousPass: number | undefined, bracketFailure: number | undefined) => ({ previousPass, bracketFailure });
+  expect(cachePressureReached('bytes', points, destinationMatrix as any, replay(38, 39))).toBe(true);
+  expect(cachePressureReached('bytes', points, destinationMatrix as any, replay(36, 39))).toBe(false);
+  expect(cachePressureReached('entries', points, destinationMatrix as any, replay(38, undefined))).toBe(false);
+  expect(cachePressureReached('entries', points, destinationMatrix as any, replay(undefined, 1))).toBe(false);
 });
 
 test('readbacks from another run are refused', () => {
@@ -161,4 +163,21 @@ test('arguments are complete, known and positive, and the output stays out of th
     await expect(contractOutputGuard(join(link, 'contract.json'), checkout)).rejects.toThrow('outside the checkout');
     await expect(contractOutputGuard(join(root, 'contract.json'), checkout)).resolves.toBeUndefined();
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('flags are decimal, given once, and keep the observation age short', () => {
+  const base = ['report.json', 'observations.json', 'matrix.json', '/private/contract.json', '--pause=40', '--warning=30', '--reserve=8', '--reviewer=R', '--review=https://example.invalid/r'];
+  expect(() => parseContractArguments([...base, '--pause=60'])).toThrow('usage');
+  expect(() => parseContractArguments(base.map(arg => arg === '--pause=40' ? '--pause=0x28' : arg))).toThrow('usage');
+  expect(() => parseContractArguments(base.map(arg => arg === '--warning=30' ? '--warning=' : arg))).toThrow('usage');
+  expect(() => parseContractArguments([...base, '--max-sample-age-ms=300000'])).toThrow('usage');
+  expect(parseContractArguments([...base, '--max-sample-age-ms=60000']).choices.maxSampleAgeMs).toBe(60000);
+});
+
+test('the attestation names the exact readbacks it relied on', () => {
+  const o = observations();
+  const contract = buildCapacityContract(rawReport(), o, matrix, choices);
+  expect(contract.attestation.observationsHash).toMatch(/^[0-9a-f]{64}$/);
+  const changed = observations() as any; changed.relayObservations[0].node = 'node-b';
+  expect(buildCapacityContract(rawReport(), changed, matrix, choices).attestation.observationsHash).not.toBe(contract.attestation.observationsHash);
 });

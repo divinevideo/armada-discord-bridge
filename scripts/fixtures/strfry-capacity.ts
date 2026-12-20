@@ -173,11 +173,12 @@ export function summarizeCapacity(report: CapacityMeasurementReport, urgentReser
  * Whether a cache case reached its pressure. Calibration keeps one relay per case,
  * so the accepted points are what its cache held, and their sum must exceed the
  * matrix's working set. A replay starts a fresh relay at every point, so no sum is
- * ever held; it shows only admission up to pause - 2, the largest room ordinary
- * chat reaches under the contract.
+ * ever held. It can show only admission up to the contract's boundary and refusal
+ * one past it, whichever bound (history count or bytes) refuses first, so it is
+ * measured once bracketing has converged there.
  */
-export function cachePressureReached(kind: "entries" | "bytes", points: { count: number; bytes: number }[], matrix: Pick<CapacityMatrix, "cacheEntryWorkingSet" | "cacheByteWorkingSet">, contract: { thresholds: { pauseHistoryCount: number } } | undefined): boolean {
-  if (contract) return points.some(point => point.count >= contract.thresholds.pauseHistoryCount - 2);
+export function cachePressureReached(kind: "entries" | "bytes", points: { count: number; bytes: number }[], matrix: Pick<CapacityMatrix, "cacheEntryWorkingSet" | "cacheByteWorkingSet">, replay: { previousPass?: number; bracketFailure?: number } | undefined): boolean {
+  if (replay) return replay.previousPass !== undefined && replay.bracketFailure !== undefined && replay.bracketFailure - replay.previousPass <= 1;
   const total = points.reduce((sum, point) => sum + (kind === "entries" ? point.count : point.bytes), 0);
   return total > (kind === "entries" ? matrix.cacheEntryWorkingSet : matrix.cacheByteWorkingSet);
 }
@@ -542,7 +543,7 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
           }
           if (bracketFailure !== undefined && previousPass !== undefined && bracketFailure - previousPass <= 1) break;
         }
-        const reached = (kind: "entries" | "bytes") => cachePressureReached(kind, [...pressure.values()], matrix, entrypointContract);
+        const reached = (kind: "entries" | "bytes") => cachePressureReached(kind, [...pressure.values()], matrix, entrypointContract ? { previousPass, bracketFailure } : undefined);
         const limits = entry.id === "cache_entries" && !reached("entries") ? "cache entry pressure not reached" : entry.id === "cache_bytes" && !reached("bytes") ? "cache byte pressure not reached" : entry.samples.some((s) => s.innerAdmissionMs === null && !s.innerNotStarted) ? "inner timing unavailable or concurrent attribution ambiguous" : undefined;
         entry.status = limits ? "unsupported" : "measured"; entry.reason = limits;
         if (instance) { await writeFile(join(output, entry.id + "-relay.log"), await relayLogs(instance.name)); }

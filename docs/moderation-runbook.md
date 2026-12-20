@@ -725,13 +725,15 @@ accepted across points is what that relay's cache held; it must exceed the
 matrix's 64 entries and 2 MiB, at least one full room. The largest fixture control
 event is about 16.9 KB, measured: control editions are NIP-44 encrypted once. A
 replay starts a fresh relay at every point, so its cache never holds that sum.
-Its cache cases show only admission up to `pause - 2`, the largest room ordinary
-chat reaches under the contract, and count as measured once that is admitted.
+Its cache cases show only admission up to the contract's boundary and refusal one
+past it, whichever bound (history count or byte maximum) refuses first. They count
+as measured once bracketing has converged there.
 The contract builder refuses a contract whose maxima exceed the matrix's working
 sets, and records both with `communities: 1`. Nothing in production reads that
 field or limits the number of mapped communities, so this condition is a process
-control: before mapping more communities, raise both working sets to the per-room
-bound times their number and calibrate again. The disposable Docker matrix keeps
+control. When installing a contract, confirm that `MODERATION_COMMUNITY_ORGS` maps
+exactly one community. Before mapping more, raise both working sets to the
+per-room bound times their number and calibrate again. The disposable Docker matrix keeps
 the larger working set.
 
 Supply `CAPACITY_DATABASE_URL` using approved private credential tooling, without
@@ -800,7 +802,10 @@ validator requires. The run is otherwise unchanged, and the contract keeps the
 raw run's hash. The history maximum is pause plus reserve plus measured
 in-flight plus one. The other maxima and the observed latency are the highest
 passing values at or below that history. The worker observes every 5 seconds,
-so 30 seconds tolerates several missed observations. The output must be an
+so 30 seconds tolerates several missed observations. `--max-sample-age-ms` may
+not exceed 60000. Flags must be decimal and given once. The attestation records
+hashes of both the raw report and the readbacks it relied on, and the tool prints
+the stream and rekey-event maxima for the pre-open checks. The output must be an
 absolute path outside this public checkout. It is written once with mode 0600 and
 never overwritten.
 
