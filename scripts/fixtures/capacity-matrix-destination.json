@@ -39,5 +39,5 @@
   "cacheEntryWorkingSet": 64,
   "cacheByteWorkingSet": 2097152,
   "heldRoots": 3,
-  "channels": 16
+  "channels": 32
 }

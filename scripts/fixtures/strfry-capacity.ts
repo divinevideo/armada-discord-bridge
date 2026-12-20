@@ -169,6 +169,16 @@ export function summarizeCapacity(report: CapacityMeasurementReport, urgentReser
       unsafeOutcomes: entry.samples.filter(sample => sample.unsafeEffect || sample.lateDatabaseWrite || !sample.okReceived).length })) };
 }
 
+/**
+ * The working sets a cache case must exceed. Calibration uses the matrix. A replay
+ * runs under a contract that pauses a room long before the matrix's sets, so it
+ * needs only one full room at the contract's maxima, which it reaches at any pause.
+ */
+export function cacheWorkingSets(matrix: Pick<CapacityMatrix, "cacheEntryWorkingSet" | "cacheByteWorkingSet">, contract: { maxima: { historyCount: number; historyBytes: number } } | undefined) {
+  return contract
+    ? { entries: Math.min(matrix.cacheEntryWorkingSet, contract.maxima.historyCount), bytes: Math.min(matrix.cacheByteWorkingSet, contract.maxima.historyBytes) }
+    : { entries: matrix.cacheEntryWorkingSet, bytes: matrix.cacheByteWorkingSet };
+}
 export function capacityContractForEntrypoint(value: unknown, identity: { imageId: string; sourceSha: string; platform: string }) {
   if (!value || typeof value !== "object" || (value as { imageId?: unknown }).imageId !== identity.imageId) throw new Error("Reviewed entrypoint contract image identity mismatch");
   return validateCapacityContract(value, identity);
@@ -531,7 +541,8 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
           if (bracketFailure !== undefined && previousPass !== undefined && bracketFailure - previousPass <= 1) break;
         }
         const generatedCount = [...pressure.values()].reduce((n, point) => n + point.count, 0), generatedBytes = [...pressure.values()].reduce((n, point) => n + point.bytes, 0);
-        const limits = entry.id === "cache_entries" && generatedCount <= matrix.cacheEntryWorkingSet ? "cache entry pressure not reached" : entry.id === "cache_bytes" && generatedBytes <= matrix.cacheByteWorkingSet ? "cache byte pressure not reached" : entry.samples.some((s) => s.innerAdmissionMs === null && !s.innerNotStarted) ? "inner timing unavailable or concurrent attribution ambiguous" : undefined;
+        const workingSets = cacheWorkingSets(matrix, entrypointContract);
+        const limits = entry.id === "cache_entries" && generatedCount <= workingSets.entries ? "cache entry pressure not reached" : entry.id === "cache_bytes" && generatedBytes <= workingSets.bytes ? "cache byte pressure not reached" : entry.samples.some((s) => s.innerAdmissionMs === null && !s.innerNotStarted) ? "inner timing unavailable or concurrent attribution ambiguous" : undefined;
         entry.status = limits ? "unsupported" : "measured"; entry.reason = limits;
         if (instance) { await writeFile(join(output, entry.id + "-relay.log"), await relayLogs(instance.name)); }
       } catch (error) { entry.status = "unsupported"; entry.reason = interrupted ? "interrupted before completion" : caseFailureReason(error, !!kube); }
@@ -548,7 +559,8 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
       await writeFile(join(output, "summary.json"), JSON.stringify(summarizeCapacity(report, process.env.CAPACITY_URGENT_RESERVE ? Number(process.env.CAPACITY_URGENT_RESERVE) : undefined), null, 2) + "\n");
       await writeFile(join(output, "report.sha256"), artifact.hash + "\n");
       await writeFile(join(output, "mode.json"), JSON.stringify({ mode: calibration ? "synthetic-library-calibration" : "actual-deployed-entrypoint", certified: false, note: "No deployment/controller/resource certification is inferred. Raw errors and unsupported cases are retained." }, null, 2) + "\n");
-      if (kube) await writeFile(join(output, "destination-observations.json"), JSON.stringify(kube.evidence, null, 2) + "\n");
+      // The run identity ties these readbacks to this run's report for the contract builder.
+      if (kube) await writeFile(join(output, "destination-observations.json"), JSON.stringify({ ...kube.evidence, measurement: { startedAt: report.startedAt, matrixHash: report.matrixHash } }, null, 2) + "\n");
     }), failure !== undefined, stopInterruptCleanup, noteSuppressed);
   }
 

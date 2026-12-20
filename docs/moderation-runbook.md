@@ -721,15 +721,16 @@ from samples the relay accepted, and admission refuses a room long before 4096
 events: the 2026-12-19 production run first refused at 61. A 4096-entry working
 set can never be reached there, and with one community mapped the deployed cache
 never fills or evicts. The cases therefore show admission with a cache holding at
-least one full room. The destination matrix asks for 64 entries and 2 MiB. Its
-history points are dense below 64, so the entrypoint replay, which a contract
-pauses near 40 events, still exceeds both working sets. The fixture's large events
-are about 27 KB on the wire (an estimate from NIP-44 padding, not a measurement).
-`capacity-contract.ts` enforces the rule: it refuses a contract whose history
-maximum exceeds the entry working set, or whose byte maximum exceeds the byte
-working set, and records both with `communities: 1`. Before mapping more
-communities, raise both working sets to the per-room bound times their number and
-calibrate again. The disposable Docker matrix keeps the larger working set.
+least one full room. Calibration must exceed the matrix's 64 entries and 2 MiB.
+A replay pauses rooms early, so it must exceed one full room at the contract's
+`maxima.historyCount` and `maxima.historyBytes` instead. The history points are
+dense below 64 so that both hold. The largest fixture control event is about
+16.9 KB, measured: control editions are NIP-44 encrypted once. The contract
+builder enforces the rule. It refuses a contract whose maxima exceed the matrix's
+working sets, and a pause whose replay cannot exceed the history maximum. It
+records both working sets with `communities: 1`. Before mapping more communities,
+raise both working sets to the per-room bound times their number and calibrate
+again. The disposable Docker matrix keeps the larger working set.
 
 Supply `CAPACITY_DATABASE_URL` using approved private credential tooling, without
 printing it or storing it in the metadata JSON. Only its credentials, database
@@ -805,6 +806,21 @@ The calibration fixture rotates the room key once, so a contract allows one
 recorded rekey. Nothing deletes `moderation.rekey_events`, so a second root
 rotation in a room is refused until a calibration that measures more rekeys
 supplies a new contract.
+
+Streams are bounded the same way. A room holds a control, a rekey and a guestbook
+stream per held root, plus one chat stream per public channel per held root:
+`3R + C*R` for `R` roots and `C` public channels. The matrix's 32 channels measure
+up to about 34 streams. With one root that allows 31 public channels; after the
+one permitted rekey, 14. Above `maxima.streamCount` the room pauses and stays
+paused until a new calibration. Check the mapped community's public channel count
+against this before opening rooms.
+
+A contract is bound to the image source it was measured on. Keep the deployed
+images unchanged from calibration until the contract is installed; a rebuild from
+a later commit has a different `MODERATION_SOURCE_SHA`, and the contract stops
+loading, which closes public mutation. Rebuilding a contract with any different
+input, including the reviewer, changes its hash, so rooms observe
+`capacity_contract_changed` and need the reviewed operator resume.
 
 With an independently reviewed candidate contract, repeat on a **new empty,
 migrated benchmark database** using `CAPACITY_MODE=entrypoint` and

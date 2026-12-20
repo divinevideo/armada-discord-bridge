@@ -1,8 +1,8 @@
 // ABOUTME: Builds a reviewed public capacity contract from one destination calibration run.
 // ABOUTME: Sets provenance only after checking the run's destination readbacks and a named controller-model review.
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { capacityReportHash, validateCapacityContract } from '../../packages/moderation/src/capacityContract';
 import type { CapacityMeasurementReport, CapacitySample, PublicCapacityContract } from '../../packages/moderation/src/capacityContract';
 import { destinationOutputGuard, quantity } from './capacity-kubernetes';
@@ -14,7 +14,17 @@ export interface ContractChoices {
   controllerReview: { reviewer: string; reference: string };
 }
 /** The cache working sets a run's matrix asked for; the run records only the matrix hash. */
-export interface CalibrationMatrix { cacheEntryWorkingSet: number; cacheByteWorkingSet: number; [key: string]: unknown }
+export interface CalibrationMatrix { historyPoints: number[]; cacheEntryWorkingSet: number; cacheByteWorkingSet: number; [key: string]: unknown }
+
+/**
+ * The fewest history entries a replay under this pause accepts across its cache
+ * case. A replay sends with one in flight, so a point is admitted while
+ * count + 1 < pause, and its bracketing converges on pause - 2. Each accepted
+ * point is a separate room in the relay's cache, so the sum is what it held.
+ */
+export function replayCacheLowerBound(historyPoints: number[], pause: number): number {
+  return [...new Set([...historyPoints.filter(count => count > 0 && count + 1 < pause), pause - 2])].reduce((sum, count) => sum + count, 0);
+}
 export type ReviewedCapacityContract = PublicCapacityContract & {
   attestation: {
     rawReportHash: string; controllerReview: ContractChoices['controllerReview'];
@@ -45,6 +55,8 @@ function claim(value: any) {
  */
 export function destinationMismatches(report: CapacityMeasurementReport, observations: any): string[] {
   const problems: string[] = [];
+  // The harness writes the run's start time and matrix hash beside its readbacks.
+  if (observations?.measurement?.startedAt !== report.startedAt || observations?.measurement?.matrixHash !== report.matrixHash) problems.push('readbacks belong to another run');
   const deployment = observations?.relayDeployment;
   if (typeof deployment?.image !== 'string' || !deployment.image.endsWith('@' + report.imageId)) problems.push('deployed relay image is not the measured image');
   const relays: any[] = Array.isArray(observations?.relayObservations) ? observations.relayObservations : [];
@@ -104,6 +116,9 @@ export function buildCapacityContract(raw: CapacityMeasurementReport, observatio
   // cases test a cache holding at least one full room, not eviction.
   need(matrix.cacheEntryWorkingSet >= historyCount, `cache entry working set ${matrix.cacheEntryWorkingSet} is below the history maximum ${historyCount}`);
   need(matrix.cacheByteWorkingSet >= highestBytes, `cache byte working set ${matrix.cacheByteWorkingSet} is below the history byte maximum ${highestBytes}`);
+  // The replay must also hold one full room, or its cache cases stay unsupported.
+  const replay = replayCacheLowerBound(matrix.historyPoints, pause);
+  need(replay > historyCount, `a replay at pause ${pause} holds ${replay} history entries, not more than the history maximum ${historyCount}; choose a higher pause`);
   const highest = (key: 'historyBytes' | 'rekeyCount' | 'streamCount' | 'innerAdmissionMs' | 'wallMs') => Math.max(...within.map(s => s[key] as number));
   const measurement: CapacityMeasurementReport = { ...raw, provenance: { destinationMatched: true, controllerModelVerified: true } };
   const contract: ReviewedCapacityContract = {
@@ -121,21 +136,27 @@ export function buildCapacityContract(raw: CapacityMeasurementReport, observatio
 }
 
 const USAGE = 'usage: bun scripts/fixtures/capacity-contract.ts measurement-report.json destination-observations.json matrix.json /private/contract.json --pause=N --warning=N --reserve=N [--max-sample-age-ms=30000] --reviewer=NAME --review=https://...';
+const FLAGS = ['pause', 'warning', 'reserve', 'max-sample-age-ms', 'reviewer', 'review'];
 export function parseContractArguments(argv: string[]) {
   const positional = argv.filter(arg => !arg.startsWith('--')), flags = Object.fromEntries(argv.filter(arg => arg.startsWith('--')).map(arg => { const [key, ...value] = arg.slice(2).split('='); return [key, value.join('=')]; }));
-  const integer = (name: string, fallback?: number) => { const value = flags[name] === undefined ? fallback : Number(flags[name]); if (!Number.isSafeInteger(value)) throw new Error(USAGE); return value!; };
+  // A mistyped flag must not silently fall back to a default.
+  if (Object.keys(flags).some(key => !FLAGS.includes(key))) throw new Error(USAGE);
+  const integer = (name: string, fallback?: number, minimum = 1) => { const value = flags[name] === undefined ? fallback : Number(flags[name]); if (!Number.isSafeInteger(value) || value! < minimum) throw new Error(USAGE); return value!; };
   if (positional.length !== 4) throw new Error(USAGE);
   const [report, observations, matrix, output] = positional;
   return { report, observations, matrix, output, choices: {
-    pauseHistoryCount: integer('pause'), warningHistoryCount: integer('warning'), urgentReserve: integer('reserve'), maxSampleAgeMs: integer('max-sample-age-ms', 30000),
+    pauseHistoryCount: integer('pause'), warningHistoryCount: integer('warning', undefined, 0), urgentReserve: integer('reserve'), maxSampleAgeMs: integer('max-sample-age-ms', 30000),
     controllerReview: { reviewer: flags.reviewer ?? '', reference: flags.review ?? '' } } };
 }
-/** The contract embeds the whole run; keep it out of this public checkout. */
-export function contractOutputGuard(output: string, checkout: string) { destinationOutputGuard(output, checkout); }
+/** The contract embeds the whole run; keep it out of this public checkout, symlinks included. */
+export async function contractOutputGuard(output: string, checkout: string): Promise<void> {
+  destinationOutputGuard(output, checkout);
+  destinationOutputGuard(join(await realpath(dirname(output)), basename(output)), await realpath(checkout));
+}
 
 if (import.meta.main) {
   const args = parseContractArguments(process.argv.slice(2));
-  contractOutputGuard(args.output, resolve(import.meta.dir, '../..'));
+  await contractOutputGuard(args.output, resolve(import.meta.dir, '../..'));
   const read = async (path: string) => JSON.parse(await readFile(path, 'utf8'));
   const contract = buildCapacityContract(await read(args.report), await read(args.observations), await read(args.matrix), args.choices);
   await writeFile(args.output, JSON.stringify(contract, null, 2) + '\n', { flag: 'wx', mode: 0o600 });

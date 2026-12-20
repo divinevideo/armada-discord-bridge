@@ -4,7 +4,7 @@ import { expect, test } from 'bun:test';
 import { REQUIRED_CAPACITY_CASES, capacityReportHash, validateCapacityContract } from '../../packages/moderation/src/capacityContract';
 import type { CapacityMeasurementReport, CapacitySample } from '../../packages/moderation/src/capacityContract';
 import { createHash } from 'node:crypto';
-import { buildCapacityContract, contractOutputGuard, destinationMismatches, parseContractArguments } from './capacity-contract';
+import { buildCapacityContract, contractOutputGuard, destinationMismatches, parseContractArguments, replayCacheLowerBound } from './capacity-contract';
 
 const sourceSha = '1'.repeat(40), harnessSha = '2'.repeat(40), digest = 'sha256:' + '3'.repeat(64);
 const image = 'registry.example/relay@' + digest;
@@ -34,6 +34,7 @@ function observations() {
     relayDeployment: { namespace: 'armada-chat', name: 'concord-relay', container: 'relay', image, resources },
     relayObservations: [{ image, imageID: 'registry.example/relay@' + digest, node: 'node-a', identity: { sourceSha, platform: 'linux/amd64' }, resources: { limits: { cpu: '2', memory: '1073741824' }, requests: { cpu: '250m', memory: '268435456' } } }],
     relayStorage: { benchmark: claim('capacity-data', 'pv-benchmark'), destination: claim('concord-relay', 'pv-production') },
+    measurement: { startedAt: 1000, matrixHash },
     databaseServerAddress: '10.0.0.2', databaseCluster: { namespace: 'postgres-clusters', name: 'postgres', image: 'registry.example/postgresql:18.1-test' },
     databaseObservation: { serverAddress: '127.0.0.1', serverVersion: '18.1', superuser: false, createDatabase: false, createRole: false, replication: false, bypassRls: false, ownsDatabase: true, roleMemberships: 0, populatedTables: 0, schemaPresent: true },
   };
@@ -97,10 +98,14 @@ test('the cache cases must have held at least one full room, from the matrix the
   expect(() => buildCapacityContract(rawReport(), observations(), { ...matrix, cacheEntryWorkingSet: 65 }, choices)).toThrow('matrix does not match the run');
   const small = { ...matrix, cacheEntryWorkingSet: 52 }, report = rawReport();
   report.matrixHash = createHash('sha256').update(JSON.stringify(small)).digest('hex');
-  expect(() => buildCapacityContract(report, observations(), small, choices)).toThrow('cache entry working set 52 is below the history maximum 53');
+  const smallObservations = observations() as any; smallObservations.measurement.matrixHash = report.matrixHash;
+  expect(() => buildCapacityContract(report, smallObservations, small, choices)).toThrow('cache entry working set 52 is below the history maximum 53');
   const thin = { ...matrix, cacheByteWorkingSet: 47999 }, byteReport = rawReport();
   byteReport.matrixHash = createHash('sha256').update(JSON.stringify(thin)).digest('hex');
-  expect(() => buildCapacityContract(byteReport, observations(), thin, choices)).toThrow('cache byte working set 47999 is below the history byte maximum 48000');
+  const thinObservations = observations() as any; thinObservations.measurement.matrixHash = byteReport.matrixHash;
+  expect(() => buildCapacityContract(byteReport, thinObservations, thin, choices)).toThrow('cache byte working set 47999 is below the history byte maximum 48000');
+  // At pause 17 a replay of points 0, 1, 16, 48, 64 accepts only 1 and 15: 16 entries, not more than 30.
+  expect(() => buildCapacityContract(rawReport(), observations(), matrix, { ...choices, pauseHistoryCount: 17, warningHistoryCount: 10 })).toThrow('a replay at pause 17 holds 16 history entries, not more than the history maximum 30');
 });
 
 test('readbacks missing on both sides are a mismatch, not a match', () => {
@@ -110,13 +115,57 @@ test('readbacks missing on both sides are a mismatch, not a match', () => {
   expect(destinationMismatches(rawReport(), p)).toContain('benchmark database was not the isolated empty target');
 });
 
-test('the contract is written only to an absolute path outside the checkout, from complete arguments', () => {
-  expect(() => contractOutputGuard('contract.json', '/work/repo')).toThrow('absolute');
-  expect(() => contractOutputGuard('/work/repo/contract.json', '/work/repo')).toThrow('outside the checkout');
-  expect(() => contractOutputGuard('/private/contract.json', '/work/repo')).not.toThrow();
+test('the contract is written only to an absolute path outside the checkout, from complete arguments', async () => {
+  await expect(contractOutputGuard('contract.json', '/work/repo')).rejects.toThrow('absolute');
+  await expect(contractOutputGuard('/work/repo/contract.json', '/work/repo')).rejects.toThrow('outside the checkout');
   const argv = ['report.json', 'observations.json', 'matrix.json', '/private/contract.json', '--pause=40', '--warning=30', '--reserve=8', '--reviewer=Synthetic Reviewer', '--review=https://example.invalid/r'];
   expect(parseContractArguments(argv)).toEqual({ report: 'report.json', observations: 'observations.json', matrix: 'matrix.json', output: '/private/contract.json',
     choices: { pauseHistoryCount: 40, warningHistoryCount: 30, urgentReserve: 8, maxSampleAgeMs: 30000, controllerReview: { reviewer: 'Synthetic Reviewer', reference: 'https://example.invalid/r' } } });
   expect(() => parseContractArguments(argv.filter(arg => !arg.startsWith('--reserve')))).toThrow('usage');
   expect(() => parseContractArguments(argv.slice(1))).toThrow('usage');
+});
+
+import { capacityFixture, cacheWorkingSets } from './strfry-capacity';
+import destinationMatrix from './capacity-matrix-destination.json';
+test('a replay holds one full room in its cache cases for every pause the builder can offer', () => {
+  const reserve = 8, inFlight = 4;
+  const bytes = new Map<number, number>(), sized = (count: number) => { if (!bytes.has(count)) bytes.set(count, capacityFixture(count, { large: true, startedAt: Date.UTC(2026, 11, 19, 12) }).historyBytes); return bytes.get(count)!; };
+  let offered = 0;
+  for (let pause = 16; pause + reserve + inFlight + 1 < 64; pause++) {
+    const historyMaximum = pause + reserve + inFlight + 1;
+    if (replayCacheLowerBound(destinationMatrix.historyPoints, pause) <= historyMaximum) continue;
+    offered++;
+    const contract = { maxima: { historyCount: historyMaximum, historyBytes: sized(historyMaximum) } } as any;
+    const target = cacheWorkingSets(destinationMatrix as any, contract);
+    // A replay sends with one in flight, so a point is admitted while count + 1 < pause. The
+    // bracketing then converges on pause - 2. These accepted points are a lower bound on its sum.
+    const accepted = [...new Set([...destinationMatrix.historyPoints.filter(count => count > 0 && count + 1 < pause), pause - 2])];
+    expect(accepted.reduce((sum, count) => sum + count, 0)).toBeGreaterThan(target.entries);
+    expect(accepted.reduce((sum, count) => sum + sized(count), 0)).toBeGreaterThan(target.bytes);
+  }
+  expect(offered).toBeGreaterThan(25);
+  // Calibration has no contract and uses the matrix as written.
+  expect(cacheWorkingSets(destinationMatrix as any, undefined)).toEqual({ entries: destinationMatrix.cacheEntryWorkingSet, bytes: destinationMatrix.cacheByteWorkingSet });
+}, 60_000); // Builds and signs the real large fixture at every history size.
+
+test('readbacks from another run are refused', () => {
+  const o = observations() as any; o.measurement = { startedAt: 999, matrixHash };
+  expect(destinationMismatches(rawReport(), o)).toContain('readbacks belong to another run');
+  const p = observations() as any; delete p.measurement;
+  expect(destinationMismatches(rawReport(), p)).toContain('readbacks belong to another run');
+});
+
+test('arguments are complete, known and positive, and the output stays out of the checkout through symlinks', async () => {
+  const base = ['report.json', 'observations.json', 'matrix.json', '/private/contract.json', '--pause=40', '--warning=30', '--reserve=8', '--reviewer=R', '--review=https://example.invalid/r'];
+  expect(() => parseContractArguments([...base, '--max-sample-age=60000'])).toThrow('usage');
+  expect(() => parseContractArguments(base.map(arg => arg === '--reserve=8' ? '--reserve=0' : arg))).toThrow('usage');
+  expect(() => parseContractArguments(base.map(arg => arg === '--pause=40' ? '--pause=0' : arg))).toThrow('usage');
+  const { mkdtemp, mkdir, symlink, rm } = await import('node:fs/promises'), { tmpdir } = await import('node:os'), { join } = await import('node:path');
+  const root = await mkdtemp(join(tmpdir(), 'contract-guard-'));
+  try {
+    const checkout = join(root, 'repo'), link = join(root, 'link');
+    await mkdir(checkout); await symlink(checkout, link);
+    await expect(contractOutputGuard(join(link, 'contract.json'), checkout)).rejects.toThrow('outside the checkout');
+    await expect(contractOutputGuard(join(root, 'contract.json'), checkout)).resolves.toBeUndefined();
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
