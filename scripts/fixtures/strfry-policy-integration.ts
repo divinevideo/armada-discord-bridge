@@ -160,9 +160,10 @@ try {
     }
     assert.equal((await store.getPolicy(setup.community.idHex))!.controlEvents.length, 3);
     const profile = await setup.owner.signer.signEvent({ kind: 0, content: "{}", tags: [], created_at: Math.floor(Date.now() / 1000) });
-    assert.equal(await writer.publish(profile), false);
-    assert.equal((await writer.query([profile.id])).length, 0);
-    console.log(`PASS deployed entrypoint ${mode}: owner setup persisted and read back; ordinary writes remain closed`);
+    // Under the built-in limits the room is open, so an ordinary profile write lands too.
+    assert.equal(await writer.publish(profile), true);
+    assert.equal((await writer.query([profile.id])).length, 1);
+    console.log(`PASS deployed entrypoint ${mode}: owner setup and ordinary writes persisted and read back under the built-in limits`);
     writer.ws.close(); reader.ws.close();
     // These rooms belong to separate relay instances. The later single-room
     // restore must not inherit their policy scope from this shared test DB.
