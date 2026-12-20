@@ -488,6 +488,9 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
           fixtureHashes.push(f.fixtureHash); communities.push([f.policy.communityId, "synthetic-capacity"]);
           await writeFile(join(directory, "calibration.json"), JSON.stringify({ contract: synthetic, communities }));
           if (kube) await kube.updateFixtures(directory);
+          // No sample is active between history points, so a database forward that
+          // died since the last sample is replaced before this point's own SQL.
+          await kube?.refreshDatabaseTransport({ idle: true });
           await store.install(f.policy, f.streams, 0);
           // A reviewed entrypoint replay uses normal operator observations,
           // taken by sample() before each send, never the calibration seed or

@@ -868,3 +868,29 @@ test('a transient API failure on a repeatable kubectl command is retried; a real
     expect((await readFile(count, 'utf8')).trim()).toBe('1');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('a kubectl wait that reaches its own deadline is a result, not an API fault', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-wait-'));
+  try {
+    const script = join(dir, 'kubectl'), count = join(dir, 'count');
+    await writeFile(script, `#!/bin/sh\nn=$(cat ${count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${count}\necho "error: timed out waiting for the condition on pods/x" >&2; exit 1\n`);
+    await chmod(script, 0o755);
+    await expect(capacityCommand([script, '-n', 'ns', 'wait', '--for=delete', 'pod/x'], undefined, [1, 1])).rejects.toThrow('wait (timeout');
+    expect((await readFile(count, 'utf8')).trim()).toBe('1');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('the restart signal is sent once: a retry would kill the restarted relay again', async () => {
+  const calls: { args: string[]; retries?: readonly number[] }[] = [];
+  const pod = (restartCount: number) => ({ metadata: { name: 'capacity-synthetic-1', uid: 'u' }, status: { containerStatuses: [{ restartCount, state: { running: {} } }] } });
+  let restarted = false;
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, async (args: string[], _input?: string, retries?: readonly number[]) => {
+    calls.push({ args, retries });
+    if (args.includes('kill -TERM 1')) { restarted = true; return ''; }
+    return JSON.stringify(pod(restarted ? 1 : 0));
+  }, async () => ({ url: 'ws://127.0.0.1:17777', stop() {}, alive: () => true }));
+  (backend as any).pods.set('capacity-synthetic-1', { uid: 'u' });
+  await backend.restart('capacity-synthetic-1', 2, 1);
+  const kill = calls.find(call => call.args.includes('kill -TERM 1'));
+  expect(kill?.retries).toEqual([]);
+});

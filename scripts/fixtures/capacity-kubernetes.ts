@@ -15,7 +15,7 @@ export interface DatabaseObservation {
 }
 type Json = Record<string, any>;
 type Resources = Pick<CapacityMatrix, 'cpu' | 'memoryBytes' | 'databaseCpu' | 'databaseMemoryBytes'>;
-export type Run = (args: string[], input?: string) => Promise<string>;
+export type Run = (args: string[], input?: string, retryDelaysMs?: readonly number[]) => Promise<string>;
 /**
  * An error whose message is a fixed string authored by this harness, so it can
  * be recorded as a case's reason without leaking anything. Everything else
@@ -210,7 +210,8 @@ export function kubectlFailure(args: string[], stderr: string): string {
   return `Capacity Kubernetes command failed: ${verb} (${category}; diagnostics withheld)`;
 }
 // Commands that can run again without a second effect: reads, and execs that
-// only check identity or replace an uploaded fixture atomically.
+// only check identity or replace an uploaded fixture atomically. The one exec
+// with an effect, the restart signal, opts out with an empty retry list.
 const REPEATABLE_VERBS = ['get', 'logs', 'wait', 'exec'];
 // Faults of the API path (Connect Gateway disconnects, token refresh, throttling),
 // not results of the command itself.
@@ -221,7 +222,9 @@ export async function capacityCommand(args: string[], input?: string, retryDelay
     try { return await capacityCommandOnce(args, input); }
     catch (error) {
       const category = error instanceof SafeDiagnostic ? error.message.match(/\(([^;]+);/)?.[1] : undefined;
-      if (attempt >= retryDelaysMs.length || !verb || !REPEATABLE_VERBS.includes(verb) || !category || !TRANSIENT_FAILURES.includes(category)) throw error;
+      // A wait that reaches its own --timeout has answered: the condition did not hold.
+      const answered = verb === 'wait' && category === 'timeout';
+      if (attempt >= retryDelaysMs.length || !verb || !REPEATABLE_VERBS.includes(verb) || !category || !TRANSIENT_FAILURES.includes(category) || answered) throw error;
       await Bun.sleep(retryDelaysMs[attempt]);
     }
   }
@@ -494,7 +497,9 @@ export class KubernetesCapacity {
   private async restartOnce(name: string, attempts: number, intervalMs: number) {
     this.pods.get(name)?.forward?.stop();
     const before = await this.owned(name), count = before.status?.containerStatuses?.[0]?.restartCount ?? 0;
-    await this.execute([...this.args(), 'exec', name, '-c', 'relay', '--', 'sh', '-c', 'kill -TERM 1']).catch(() => {});
+    // Never retried: killing PID 1 can end the exec stream with an error, and a
+    // repeat would kill the relay that just restarted.
+    await this.execute([...this.args(), 'exec', name, '-c', 'relay', '--', 'sh', '-c', 'kill -TERM 1'], undefined, []).catch(() => {});
     for (let n = 0; n < attempts; n++) { const pod = await this.owned(name); if ((pod.status?.containerStatuses?.[0]?.restartCount ?? 0) > count && pod.status?.containerStatuses?.[0]?.state?.running) { const f = await this.portForward([...this.args(), 'pod/' + name]); this.trackRelayForward(name, f); return f.url; } await Bun.sleep(intervalMs); }
     throw new SafeDiagnostic('Benchmark container did not restart with retained data');
   }
