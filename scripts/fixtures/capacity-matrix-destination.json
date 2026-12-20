@@ -3,7 +3,10 @@
   "historyPoints": [
     0,
     1,
+    8,
     16,
+    32,
+    48,
     64,
     256,
     1024,
@@ -33,8 +36,8 @@
     "sql_timeout",
     "external_timeout"
   ],
-  "cacheEntryWorkingSet": 256,
-  "cacheByteWorkingSet": 4194304,
+  "cacheEntryWorkingSet": 64,
+  "cacheByteWorkingSet": 2097152,
   "heldRoots": 3,
   "channels": 16
 }

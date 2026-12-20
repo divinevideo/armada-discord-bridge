@@ -3,10 +3,13 @@
 import { expect, test } from 'bun:test';
 import { REQUIRED_CAPACITY_CASES, capacityReportHash, validateCapacityContract } from '../../packages/moderation/src/capacityContract';
 import type { CapacityMeasurementReport, CapacitySample } from '../../packages/moderation/src/capacityContract';
-import { buildCapacityContract, destinationMismatches } from './capacity-contract';
+import { createHash } from 'node:crypto';
+import { buildCapacityContract, contractOutputGuard, destinationMismatches, parseContractArguments } from './capacity-contract';
 
 const sourceSha = '1'.repeat(40), harnessSha = '2'.repeat(40), digest = 'sha256:' + '3'.repeat(64);
 const image = 'registry.example/relay@' + digest;
+const matrix = { version: 1, historyPoints: [0, 1, 16, 48, 64], cacheEntryWorkingSet: 64, cacheByteWorkingSet: 2097152 };
+const matrixHash = createHash('sha256').update(JSON.stringify(matrix)).digest('hex');
 const database = 'cnpg=postgres-clusters/postgres;image=registry.example/postgresql:18.1-test;cpus=2;memoryBytes=8589934592';
 
 function sample(caseId: CapacitySample['caseId'], historyCount: number, extra: Partial<CapacitySample> = {}): CapacitySample {
@@ -16,7 +19,7 @@ function sample(caseId: CapacitySample['caseId'], historyCount: number, extra: P
 function rawReport(): CapacityMeasurementReport {
   return {
     version: 1, sourceSha, harnessSha, imageId: digest, platform: 'linux/amd64', resourceEnvelope: { cpus: 2, memoryBytes: 1073741824, database },
-    fixtureHash: '4'.repeat(64), matrixHash: '5'.repeat(64), startedAt: 1000, finishedAt: 2000, emulated: false, certified: false,
+    fixtureHash: '4'.repeat(64), matrixHash, startedAt: 1000, finishedAt: 2000, emulated: false, certified: false,
     provenance: { destinationMatched: false, controllerModelVerified: false },
     cases: REQUIRED_CAPACITY_CASES.map(id => ['plugin_failure', 'sql_timeout', 'external_timeout'].includes(id)
       ? { id, status: 'measured' as const, samples: [sample(id, 1, { expectedAccept: false, accepted: false, persisted: false, fanout: false })] }
@@ -40,13 +43,14 @@ const identity = { sourceSha, platform: 'linux/amd64' };
 
 test('a matching run and a named controller review produce a contract the production validator accepts', () => {
   const raw = rawReport();
-  const contract = buildCapacityContract(raw, observations(), choices);
+  const contract = buildCapacityContract(raw, observations(), matrix, choices);
   expect(validateCapacityContract(contract, identity)).toBe(contract);
   expect(contract.measurement.provenance).toEqual({ destinationMatched: true, controllerModelVerified: true });
   // Only the two provenance flags differ from the raw run, and the raw hash is kept to show it.
   expect(contract.attestation.rawReportHash).toBe(capacityReportHash(raw));
   expect(capacityReportHash({ ...contract.measurement, provenance: raw.provenance })).toBe(capacityReportHash(raw));
   expect(contract.attestation.controllerReview).toEqual(choices.controllerReview);
+  expect(contract.attestation.cache).toEqual({ entryWorkingSet: 64, byteWorkingSet: 2097152, communities: 1 });
   expect(raw.provenance.destinationMatched).toBe(false);
   // Bounds come from passing samples at or below the history maximum: pause + reserve + in-flight + 1.
   expect(contract.maxima).toEqual({ historyCount: 53, historyBytes: 48000, rekeyCount: 1, streamCount: 3, inFlight: 4, innerAdmissionMs: 148 });
@@ -70,19 +74,49 @@ test('the contract is refused when the run did not measure the deployed destinat
   ] as const) {
     const o = observations(); change(o);
     expect(destinationMismatches(rawReport(), o)).toContain(reason);
-    expect(() => buildCapacityContract(rawReport(), o, choices)).toThrow(reason);
+    expect(() => buildCapacityContract(rawReport(), o, matrix, choices)).toThrow(reason);
   }
 });
 
 test('the contract is refused without a named controller review or past the measured envelope', () => {
   for (const review of [{ reviewer: '', reference: 'https://example.invalid/r' }, { reviewer: 'x', reference: '' }, { reviewer: 'x', reference: 'not a link' }]) {
-    expect(() => buildCapacityContract(rawReport(), observations(), { ...choices, controllerReview: review })).toThrow('controller-model review');
+    expect(() => buildCapacityContract(rawReport(), observations(), matrix, { ...choices, controllerReview: review })).toThrow('controller-model review');
   }
-  // 61 is the earliest failure; the candidate pause is 61 - 1 - 8 - 4 = 48.
-  expect(() => buildCapacityContract(rawReport(), observations(), { ...choices, pauseHistoryCount: 49 })).toThrow('above the measured candidate 48');
-  expect(validateCapacityContract(buildCapacityContract(rawReport(), observations(), { ...choices, pauseHistoryCount: 36 }), identity).thresholds.pauseHistoryCount).toBe(36);
+  // The summary candidate is min(60, 61 - 1) - 8 - 4 = 48, but the history maximum must not exceed the
+  // highest passing sample (60), so the usable pause is 60 - 8 - 4 - 1 = 47.
+  expect(validateCapacityContract(buildCapacityContract(rawReport(), observations(), matrix, { ...choices, pauseHistoryCount: 47 }), identity).maxima.historyCount).toBe(60);
+  expect(() => buildCapacityContract(rawReport(), observations(), matrix, { ...choices, pauseHistoryCount: 48 })).toThrow('above the usable maximum 47');
+  expect(validateCapacityContract(buildCapacityContract(rawReport(), observations(), matrix, { ...choices, pauseHistoryCount: 36 }), identity).thresholds.pauseHistoryCount).toBe(36);
   const incomplete = rawReport(); incomplete.cases[4].status = 'unsupported';
-  expect(() => buildCapacityContract(incomplete, observations(), choices)).toThrow('no measured candidate');
+  expect(() => buildCapacityContract(incomplete, observations(), matrix, choices)).toThrow('no measured candidate');
   const already = rawReport(); already.provenance.destinationMatched = true;
-  expect(() => buildCapacityContract(already, observations(), choices)).toThrow('raw calibration report');
+  expect(() => buildCapacityContract(already, observations(), matrix, choices)).toThrow('raw calibration report');
+});
+
+test('the cache cases must have held at least one full room, from the matrix the run actually used', () => {
+  expect(() => buildCapacityContract(rawReport(), observations(), { ...matrix, cacheEntryWorkingSet: 65 }, choices)).toThrow('matrix does not match the run');
+  const small = { ...matrix, cacheEntryWorkingSet: 52 }, report = rawReport();
+  report.matrixHash = createHash('sha256').update(JSON.stringify(small)).digest('hex');
+  expect(() => buildCapacityContract(report, observations(), small, choices)).toThrow('cache entry working set 52 is below the history maximum 53');
+  const thin = { ...matrix, cacheByteWorkingSet: 47999 }, byteReport = rawReport();
+  byteReport.matrixHash = createHash('sha256').update(JSON.stringify(thin)).digest('hex');
+  expect(() => buildCapacityContract(byteReport, observations(), thin, choices)).toThrow('cache byte working set 47999 is below the history byte maximum 48000');
+});
+
+test('readbacks missing on both sides are a mismatch, not a match', () => {
+  const o = observations() as any; delete o.relayDeployment.resources; delete o.relayObservations[0].resources;
+  expect(destinationMismatches(rawReport(), o)).toContain('relay resources were not recorded');
+  const p = observations() as any; delete p.databaseServerAddress; delete p.databaseObservation.serverAddress;
+  expect(destinationMismatches(rawReport(), p)).toContain('benchmark database was not the isolated empty target');
+});
+
+test('the contract is written only to an absolute path outside the checkout, from complete arguments', () => {
+  expect(() => contractOutputGuard('contract.json', '/work/repo')).toThrow('absolute');
+  expect(() => contractOutputGuard('/work/repo/contract.json', '/work/repo')).toThrow('outside the checkout');
+  expect(() => contractOutputGuard('/private/contract.json', '/work/repo')).not.toThrow();
+  const argv = ['report.json', 'observations.json', 'matrix.json', '/private/contract.json', '--pause=40', '--warning=30', '--reserve=8', '--reviewer=Synthetic Reviewer', '--review=https://example.invalid/r'];
+  expect(parseContractArguments(argv)).toEqual({ report: 'report.json', observations: 'observations.json', matrix: 'matrix.json', output: '/private/contract.json',
+    choices: { pauseHistoryCount: 40, warningHistoryCount: 30, urgentReserve: 8, maxSampleAgeMs: 30000, controllerReview: { reviewer: 'Synthetic Reviewer', reference: 'https://example.invalid/r' } } });
+  expect(() => parseContractArguments(argv.filter(arg => !arg.startsWith('--reserve')))).toThrow('usage');
+  expect(() => parseContractArguments(argv.slice(1))).toThrow('usage');
 });

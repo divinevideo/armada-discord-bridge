@@ -716,17 +716,20 @@ injected into the relay image. The current destination matrix describes 2 CPU /
 reviewed deployment readbacks.
 
 The destination matrix sizes the cache cases from the deployment, not from the
-4096-event protocol ceiling. A cache case counts history only from samples the
-relay accepted, and admission refuses a room long before 4096 events. The
-2026-12-19 production run first refused at 61 events, so a 4096-entry working
-set can never be reached and both cache cases would stay unsupported. The
-destination matrix asks for 256 entries and 4 MiB: four times the largest
-history one room can reach under any contract that run supports, which is
-below 64 events of at most about 16 KiB each. The relay holds every admitted
-history at once, so this covers only deployments whose `MODERATION_COMMUNITY_ORGS`
-maps a single community. Before mapping more communities, multiply the per-room
-bound by their number, raise both working sets to match, and calibrate again.
-The disposable Docker matrix keeps the larger working set.
+relay's cache limit of 4096 entries and 16 MiB. A cache case counts history only
+from samples the relay accepted, and admission refuses a room long before 4096
+events: the 2026-12-19 production run first refused at 61. A 4096-entry working
+set can never be reached there, and with one community mapped the deployed cache
+never fills or evicts. The cases therefore show admission with a cache holding at
+least one full room. The destination matrix asks for 64 entries and 2 MiB. Its
+history points are dense below 64, so the entrypoint replay, which a contract
+pauses near 40 events, still exceeds both working sets. The fixture's large events
+are about 27 KB on the wire (an estimate from NIP-44 padding, not a measurement).
+`capacity-contract.ts` enforces the rule: it refuses a contract whose history
+maximum exceeds the entry working set, or whose byte maximum exceeds the byte
+working set, and records both with `communities: 1`. Before mapping more
+communities, raise both working sets to the per-room bound times their number and
+calibrate again. The disposable Docker matrix keeps the larger working set.
 
 Supply `CAPACITY_DATABASE_URL` using approved private credential tooling, without
 printing it or storing it in the metadata JSON. Only its credentials, database
@@ -774,14 +777,18 @@ from one destination run's `measurement-report.json` and
 `destination-observations.json`:
 
 ```sh
-bun scripts/fixtures/capacity-contract.ts measurement-report.json destination-observations.json contract.json \
+bun scripts/fixtures/capacity-contract.ts measurement-report.json destination-observations.json \
+  scripts/fixtures/capacity-matrix-destination.json /private/path/contract.json \
   --pause=N --warning=N --reserve=N --max-sample-age-ms=30000 --reviewer=NAME --review=https://...
 ```
 
 It refuses unless the readbacks show the deployed relay image and resources,
 matching but separate storage, the measured database image, and an isolated,
 empty and unprivileged benchmark database. It also refuses unless every case was
-measured and the pause is at or below the measured candidate. `--reviewer` and
+measured, the matrix is the one the run used, and the pause is at or below the
+usable maximum. The usable maximum is the summary candidate or, if lower, the highest
+passing history minus reserve, in-flight and one, because the validator refuses an
+unmeasured history maximum. `--reviewer` and
 `--review` name who reviewed the controller-model assumption, that churn from
 independently authorized actors between operator observations fits within the
 reserve, and where that review is recorded. Only then does it set
@@ -790,8 +797,14 @@ validator requires. The run is otherwise unchanged, and the contract keeps the
 raw run's hash. The history maximum is pause plus reserve plus measured
 in-flight plus one. The other maxima and the observed latency are the highest
 passing values at or below that history. The worker observes every 5 seconds,
-so 30 seconds tolerates several missed observations. The output file is written
-once with mode 0600 and never overwritten.
+so 30 seconds tolerates several missed observations. The output must be an
+absolute path outside this public checkout. It is written once with mode 0600 and
+never overwritten.
+
+The calibration fixture rotates the room key once, so a contract allows one
+recorded rekey. Nothing deletes `moderation.rekey_events`, so a second root
+rotation in a room is refused until a calibration that measures more rekeys
+supplies a new contract.
 
 With an independently reviewed candidate contract, repeat on a **new empty,
 migrated benchmark database** using `CAPACITY_MODE=entrypoint` and
