@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type postgres from "postgres";
 import { CAPACITY_REFUSAL, CapacityRefusal, PublicCapacityStore } from "./publicCapacity";
-import type { PublicCapacityContract } from "./capacityContract";
+import type { PublicCapacityLimits } from "./publicCapacity";
 import { openWrap, parseEdition, banlistLocator, hex32, isAuthorized, Permissions, citationFromTags, citationSatisfied } from "@armada-bridge/concord-core";
 import type { NostrEvent } from "nostr-tools/pure";
 import { bytesToHex } from "@armada-bridge/concord-core";
@@ -34,7 +34,7 @@ export function mergedControlEvents(installed: NostrEvent[], accepted: NostrEven
 }
 
 export interface AdmissionTimingSample { innerAdmissionMs: number; action: "accept" | "reject"; eventId?: string }
-export interface PolicyStoreOptions { capacity?: { communities: ReadonlyMap<string, string>; contract: PublicCapacityContract | undefined }; onAdmissionTiming?: (sample: AdmissionTimingSample) => void }
+export interface PolicyStoreOptions { capacity?: { communities: ReadonlyMap<string, string>; contract: PublicCapacityLimits | undefined }; onAdmissionTiming?: (sample: AdmissionTimingSample) => void }
 export class PolicyStore {
   private readonly capacity: PublicCapacityStore | undefined;
   constructor(private readonly sql: postgres.Sql, private readonly options: PolicyStoreOptions = {}) { if (options.capacity) this.capacity = new PublicCapacityStore(sql, options.capacity.contract); }
