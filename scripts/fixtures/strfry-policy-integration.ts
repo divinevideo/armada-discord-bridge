@@ -9,7 +9,7 @@ import { relayFixture } from "./relay-events";
 import { moderationFixture } from "./moderation-events";
 import { exerciseModerationRuntime } from "./moderation-runtime";
 import { capacityCalibrationLauncher } from "./strfry-capacity";
-import { PublicCapacityStore } from "../../packages/moderation/src/publicCapacity";
+import { BUILT_IN_CAPACITY_LIMITS, PublicCapacityStore } from "../../packages/moderation/src/publicCapacity";
 import type { PublicCapacityContract } from "../../packages/moderation/src/capacityContract";
 import { PolicyStore, migrateModeration } from "../../packages/moderation/src/policyStore";
 
@@ -140,7 +140,11 @@ try {
     await store.install({ ...setup.policy, rootEpoch: "0", controlEvents: [], banned: [], validUntil: Date.now() + 60_000 }, [setup.controlStream, setup.guestbookStream], 0);
     calibration.communities.push([setup.community.idHex, "synthetic"]);
     await writeFile(join(directory, "calibration.json"), JSON.stringify(calibration), { mode: 0o644 });
-    await new PublicCapacityStore(sql, undefined).observeCurrent("synthetic", setup.community.idHex);
+    // A deployed worker with no usable contract file observes under the built-in
+    // limits, so the strict relay admits this room's owner setup through the
+    // normal gate. The chat below belongs to a room observed under the synthetic
+    // calibration contract, whose hash differs, so it stays refused.
+    await new PublicCapacityStore(sql, BUILT_IN_CAPACITY_LIMITS).observeCurrent("synthetic", setup.community.idHex);
     const instance = await relay(mode), writer = await connect(instance.url), reader = await connect(instance.url);
     reader.ws.send(JSON.stringify(["REQ", "strict-live", { authors: [fixture.chatKey.pk] }]));
     await waitFor(() => reader.messages.some(m => m[0] === "EOSE") ? true : undefined);
