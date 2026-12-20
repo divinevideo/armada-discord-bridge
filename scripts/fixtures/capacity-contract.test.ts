@@ -181,3 +181,10 @@ test('the attestation names the exact readbacks it relied on', () => {
   const changed = observations() as any; changed.relayObservations[0].node = 'node-b';
   expect(buildCapacityContract(rawReport(), changed, matrix, choices).attestation.observationsHash).not.toBe(contract.attestation.observationsHash);
 });
+
+test('storage readbacks missing on both sides are a mismatch, not a match', () => {
+  const o = observations() as any;
+  delete o.relayStorage.benchmark.spec.storageClassName; delete o.relayStorage.destination.spec.storageClassName;
+  delete o.relayStorage.benchmark.spec.resources; delete o.relayStorage.destination.spec.resources;
+  expect(destinationMismatches(rawReport(), o)).toContain('benchmark storage was not recorded');
+});

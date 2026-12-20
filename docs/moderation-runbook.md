@@ -729,9 +729,10 @@ Its cache cases show only admission up to the contract's boundary and refusal on
 past it, whichever bound (history count or byte maximum) refuses first. They count
 as measured once bracketing has converged there.
 The contract builder refuses a contract whose maxima exceed the matrix's working
-sets, and records both with `communities: 1`. Nothing in production reads that
-field or limits the number of mapped communities, so this condition is a process
-control. When installing a contract, confirm that `MODERATION_COMMUNITY_ORGS` maps
+sets, and records both with `communities: 1`. The worker refuses to start with
+more than one mapped community (`validateWorkerCommunity`), but nothing reads that
+field, and the relay and portal accept a mapping of any size, so this condition is
+partly a process control. When installing a contract, confirm that `MODERATION_COMMUNITY_ORGS` maps
 exactly one community. Before mapping more, raise both working sets to the
 per-room bound times their number and calibrate again. The disposable Docker matrix keeps
 the larger working set.
@@ -829,7 +830,7 @@ and one root that is 31 channels; after the one permitted rotation, 14. Above
 `maxima.streamCount` the room pauses and stays paused until a new calibration.
 
 A contract is bound to the image source it was measured on. Keep the deployed
-images unchanged from calibration until the contract is installed; a rebuild from
+images unchanged from calibration for as long as the contract is in use; a rebuild from
 a later commit has a different `MODERATION_SOURCE_SHA`, and the contract stops
 loading, which closes public mutation. Rebuilding a contract with any different
 input, including the reviewer, changes its hash, so rooms observe
