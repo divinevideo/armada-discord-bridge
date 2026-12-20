@@ -60,6 +60,8 @@ export function destinationMismatches(report: CapacityMeasurementReport, observa
     if (canonical(resources(relay?.resources)) !== canonical(resources(deployment?.resources))) problems.push('a benchmark relay ran with other resources');
   }
   const benchmark = observations?.relayStorage?.benchmark, destination = observations?.relayStorage?.destination;
+  const storageRecorded = (value: ReturnType<typeof claim>) => typeof value.storageClassName === 'string' && typeof value.volumeMode === 'string' && Array.isArray(value.accessModes) && Number.isFinite(value.storage);
+  if (!storageRecorded(claim(benchmark)) || !storageRecorded(claim(destination))) problems.push('benchmark storage was not recorded');
   if (!benchmark || !destination || benchmark.name === destination.name || benchmark.spec?.volumeName === destination.spec?.volumeName
     || canonical(claim(benchmark)) !== canonical(claim(destination))) problems.push('benchmark storage does not match the relay claim');
   if (typeof observations?.databaseCluster?.image !== 'string' || !report.resourceEnvelope.database.split(';').includes('image=' + observations.databaseCluster.image)) problems.push('database image differs from the measured envelope');
