@@ -1,6 +1,21 @@
 import { nip77 } from 'nostr-tools';
 import type { NRelay1, NostrFilter, NostrEvent } from '@nostrify/nostrify';
 
+// websocket-ts rebuilds the listener array after dispatch, undoing a removal
+// made inside the callback. Defer removal until that write has finished or
+// each repair keeps its inventory and fetched events for the socket's lifetime.
+export function releaseRelayListeners(
+  socket: NRelay1['socket'], message: (socket: unknown, event: MessageEvent) => void,
+  closed: () => void, open?: () => void,
+): void {
+  queueMicrotask(() => {
+    socket.removeEventListener('message', message);
+    if (open) socket.removeEventListener('open', open);
+    socket.removeEventListener('close', closed);
+    socket.removeEventListener('error', closed);
+  });
+}
+
 export const REPLAY_MAX_IDS = 16_384;
 export class ReplayWindowLimitError extends Error {}
 export class ReplayAuthError extends Error {}
@@ -18,10 +33,7 @@ export function enumerateInventory(socket: NRelay1['socket'], filter: NostrFilte
     const finish = (error?: unknown) => {
       if (done) return;
       done = true;
-      socket.removeEventListener('message', message);
-      socket.removeEventListener('open', open);
-      socket.removeEventListener('close', closed);
-      socket.removeEventListener('error', closed);
+      releaseRelayListeners(socket, message, closed, open);
       signal.removeEventListener('abort', aborted);
       // Never put session frames on websocket-ts's reconnect queue.
       if (started && socket.readyState === WebSocket.OPEN) {
@@ -90,10 +102,7 @@ export function fetchInventory(socket: NRelay1['socket'], ids: string[], filter:
     const found = new Map<string, NostrEvent>();
     const finish = (error?: unknown) => {
       if (done) return; done = true;
-      socket.removeEventListener('message', message);
-      socket.removeEventListener('open', open);
-      socket.removeEventListener('close', closed);
-      socket.removeEventListener('error', closed);
+      releaseRelayListeners(socket, message, closed, open);
       signal.removeEventListener('abort', aborted);
       if (started && socket.readyState === WebSocket.OPEN) {
         try { socket.send(JSON.stringify(['CLOSE', id])); } catch { /* No queue after disconnect. */ }
@@ -107,6 +116,7 @@ export function fetchInventory(socket: NRelay1['socket'], ids: string[], filter:
       try { socket.send(JSON.stringify(['REQ', id, { ...filter, ids, limit: ids.length }])); } catch (error) { finish(error); }
     };
     const message = (_socket: unknown, incoming: MessageEvent) => {
+      if (done) return;
       const raw = String(incoming.data);
       if (raw.length > 1024 * 1024) { finish(new Error('Exact-ID event frame exceeds 1 MiB')); return; }
       let frame: unknown;

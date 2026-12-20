@@ -14,6 +14,7 @@ export function inventoryServer(events: NostrEvent[], opts: { cap?: number; fail
     websocket: { message(ws, value) {
       const frame = JSON.parse(String(value)); frames.push(frame);
       const [kind, id] = frame;
+      if (kind === 'EVENT') { ws.send(JSON.stringify(['OK', id.id, true, ''])); return; }
       if (kind === 'NEG-CLOSE') { sessions.delete(id); return; }
       if (kind === 'NEG-OPEN' || kind === 'NEG-MSG') {
         if (opts.disconnect) { ws.close(); return; }
@@ -45,6 +46,25 @@ function events(count: number) {
   const sk = generateSecretKey();
   return Array.from({ length: count }, (_, i) => finalizeEvent({ kind: 1059, tags: [], content: `synthetic ${i}`, created_at: 100 }, sk));
 }
+
+test('completed repairs and publishes release listeners on a reused relay socket', async () => {
+  const all = events(2), relay = inventoryServer(all), pool = new RelayPool([relay.url]);
+  try {
+    const socket = pool['relay'](relay.url).socket;
+    // Count the transport's retained callbacks. Merely spying on removeEventListener
+    // misses callbacks restored by websocket-ts when dispatch returns.
+    const counts = () => Object.fromEntries(Object.entries(
+      (socket as unknown as { _options: { listeners: Record<string, unknown[]> } })._options.listeners,
+    ).map(([type, listeners]) => [type, listeners.length]));
+    const baseline = counts();
+    for (let round = 0; round < 8; round++) {
+      const ids = await pool.enumerateRelay(relay.url, { kinds: [1059] });
+      expect(await pool.fetchRelay(relay.url, ids, { kinds: [1059] })).toHaveLength(2);
+      await pool.publish(all[0]);
+    }
+    expect(counts()).toEqual(baseline);
+  } finally { await pool.close(); relay.server.stop(true); }
+});
 
 test('inventory enumerates every same-second ID independently of a lower REQ cap', async () => {
   const all = events(20), relay = inventoryServer(all, { cap: 4 }), pool = new RelayPool([relay.url]);

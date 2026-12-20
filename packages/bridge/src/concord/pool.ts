@@ -19,7 +19,7 @@ import {
 import { assertEffectCurrent } from "../effectGuard";
 import { NRelay1 } from "@nostrify/nostrify";
 import type { NostrClientMsg, NostrEvent, NostrFilter } from "@nostrify/nostrify";
-import { enumerateInventory, fetchInventory, ReplayAuthError } from "./reconciliation";
+import { enumerateInventory, fetchInventory, releaseRelayListeners, ReplayAuthError } from "./reconciliation";
 import { finalizeEvent, generateSecretKey, getEventHash, verifyEvent } from "nostr-tools/pure";
 
 /** NRelay1 keeps `send` protected; the AUTH fan-out needs it. */
@@ -44,9 +44,7 @@ class AuthedNRelay1 extends NRelay1 {
   async waitForAuth(signal: AbortSignal): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
-        this.socket.removeEventListener("message", check);
-        this.socket.removeEventListener("close", closed);
-        this.socket.removeEventListener("error", closed);
+        releaseRelayListeners(this.socket, check, closed);
         signal.removeEventListener("abort", aborted);
       };
       const finish = (error?: Error) => { cleanup(); error ? reject(error) : resolve(); };
@@ -75,9 +73,7 @@ class AuthedNRelay1 extends NRelay1 {
     if (this.socket.readyState !== WebSocket.OPEN) throw new Error("Relay is not connected");
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
-        this.socket.removeEventListener("message", message);
-        this.socket.removeEventListener("close", closed);
-        this.socket.removeEventListener("error", closed);
+        releaseRelayListeners(this.socket, message, closed);
         signal?.removeEventListener("abort", aborted);
       };
       const finish = (error?: Error) => { cleanup(); error ? reject(error) : resolve(); };
