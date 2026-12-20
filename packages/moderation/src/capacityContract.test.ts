@@ -100,7 +100,8 @@ describe("capacity measurement fixtures", () => {
   });
   it("counts deterministic distinct valid signed editions with monotonic valid chains", () => {
     for (const count of [0, 1, 16]) {
-      const first = capacityFixture(count, { roots: 3, channels: 4 }), second = capacityFixture(count, { roots: 3, channels: 4 });
+      // A fixed start keeps both builds in one UTC day; fixture dates follow the run day.
+      const startedAt = Date.UTC(2026, 11, 19, 12), first = capacityFixture(count, { roots: 3, channels: 4, startedAt }), second = capacityFixture(count, { roots: 3, channels: 4, startedAt });
       expect(first.fixtureHash).toBe(second.fixtureHash);
       expect(new Set(first.policy.controlEvents.map(e => e.id)).size).toBe(count);
       expect(first.policy.controlEvents.map(verifiedEvent).length).toBe(count);
