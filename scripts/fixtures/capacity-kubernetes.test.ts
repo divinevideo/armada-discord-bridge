@@ -650,7 +650,7 @@ for (const acquisition of ['database', 'relay'] as const) {
     const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any,
       async args => { if (!args.includes('get')) return ''; pod.status.containerStatuses[0].restartCount = reads++ === 0 ? 0 : 1; return JSON.stringify(pod); },
       async () => { opening = true; await pending; return { url: 'ws://127.0.0.1:43210', stop: () => { stopped = true; } }; });
-    (backend as any).databasePrimary = { name: 'primary', uid: 'u', address: '10.0.0.7' };
+    (backend as any).databasePrimary = { name: 'primary', uid: 'u', address: '10.0.0.7', restarts: 0 };
     (backend as any).pods.set('capacity-synthetic-1', { uid: 'u' });
     const acquiring = (acquisition === 'database'
       ? backend.controllerDatabaseURL(`postgres://${config.databaseRole}:synthetic@ignored/${config.databaseName}`)
@@ -688,3 +688,244 @@ for (const failure of ['unreadable', 'replaced'] as const) {
     expect(deletes[0]).toContain('/pods/healthy');
   });
 }
+
+test('a forward can be pinned to a local port so a replacement keeps the same endpoint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-forward-port-'));
+  let f: Awaited<ReturnType<typeof forward>> | undefined;
+  try {
+    const script = join(dir, 'kubectl');
+    await writeFile(script, `#!/usr/bin/env bun\nconst [local, remote] = process.argv.at(-1)!.split(':');\nconsole.log("Forwarding from 127.0.0.1:" + (local || "40000") + " -> " + remote);\nsetInterval(() => {}, 1000);\n`);
+    await chmod(script, 0o755);
+    f = await forward([script, 'pod/synthetic'], 5432, 15499);
+    expect(f.url).toBe('ws://127.0.0.1:15499');
+  } finally { f?.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('the database forward is replaced on the same local port when it dies or ages out between samples', async () => {
+  const m = { ...fullMatrix, ...matrix } as any;
+  const relay = benchmarkPod(config, m, 'capacity-synthetic-1').spec.containers[0];
+  const storage = { metadata: { labels: { 'divine.video/capacity-benchmark': 'true' } }, status: { phase: 'Bound' }, spec: { volumeName: 'synthetic-benchmark-pv', storageClassName: 'synthetic-rwo', volumeMode: 'Filesystem', accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '20Gi' } } } };
+  let primaryUID = 'synthetic-primary-uid';
+  const execute = async (args: string[]) => {
+    if (args.includes('deployment')) return JSON.stringify({ spec: { template: { spec: { containers: [relay] } } } });
+    if (args.includes('pvc')) return JSON.stringify(args.includes('capacity-data') ? storage : { ...storage, spec: { ...storage.spec, volumeName: 'synthetic-production-pv' } });
+    if (args.includes('namespace')) return JSON.stringify({ metadata: { name: config.namespace, labels: { 'divine.video/capacity-benchmark': 'true' } } });
+    if (args.includes('networkpolicies')) return JSON.stringify({ items: [{ spec: { podSelector: {}, policyTypes: ['Ingress'] } }] });
+    if (args.includes('cluster')) return JSON.stringify({ spec: { imageName: 'registry.example/postgresql:18.1-test', resources: { limits: { cpu: '2', memory: '8Gi' } } }, status: { currentPrimary: 'synthetic-postgres-primary' } });
+    if (args.includes('pod')) return JSON.stringify({ metadata: { uid: primaryUID }, spec: { containers: [{ name: 'postgres', image: 'registry.example/postgresql:18.1-test', resources: { limits: { cpu: '2', memory: '8Gi' } } }] }, status: { podIP: '10.0.0.2' } });
+    return JSON.stringify({ items: [] });
+  };
+  const opened: { localPort?: number; alive: boolean; stopped: boolean }[] = [];
+  let boundPort = 15432;
+  const backend = new KubernetesCapacity(config, m, execute, async (args, port, localPort) => {
+    expect(port).toBe(5432);
+    expect(args.at(-1)).toBe('pod/synthetic-postgres-primary');
+    const record = { localPort, alive: true, stopped: false };
+    opened.push(record);
+    return { url: `ws://127.0.0.1:${boundPort}`, stop: () => { record.stopped = true; record.alive = false; }, alive: () => record.alive };
+  });
+  await backend.prepare();
+  const credentialURL = `postgres://${config.databaseRole}:synthetic-password@unrelated.example/${config.databaseName}`;
+  const bound = await backend.controllerDatabaseURL(credentialURL);
+  expect(opened).toHaveLength(1);
+
+  // A live, young forward is left alone.
+  await backend.refreshDatabaseTransport({ idle: true });
+  expect(opened).toHaveLength(1);
+
+  // A dead forward is replaced on the same local port, so the bound URL keeps working.
+  opened[0].alive = false;
+  await backend.refreshDatabaseTransport({ idle: false });
+  expect(opened).toHaveLength(2);
+  expect(opened[1].localPort).toBe(15432);
+  expect(() => backend.assertTransportAlive()).not.toThrow();
+
+  // An aged forward is recycled only when no other sample is using it.
+  await backend.refreshDatabaseTransport({ idle: false, maxAgeMs: 0 });
+  expect(opened).toHaveLength(2);
+  await backend.refreshDatabaseTransport({ idle: true, maxAgeMs: 0 });
+  expect(opened).toHaveLength(3);
+  expect(opened[1].stopped).toBe(true);
+  expect(opened[2].localPort).toBe(15432);
+
+  // A replacement that lands on another port, or a changed primary, fails closed.
+  boundPort = 15433;
+  opened[2].alive = false;
+  await expect(backend.refreshDatabaseTransport({ idle: true })).rejects.toThrow('Database forward moved');
+  expect(opened[3].stopped).toBe(true);
+  expect(() => backend.assertTransportAlive()).toThrow('database transport exited');
+  boundPort = 15432;
+  primaryUID = 'replacement-primary-uid';
+  await expect(backend.refreshDatabaseTransport({ idle: true })).rejects.toThrow('primary changed');
+  await backend.finish();
+});
+
+test('a relay forward is replaced on the same local port when it dies or ages out', async () => {
+  const opened: { args: string[]; localPort?: number; alive: boolean; stopped: boolean }[] = [];
+  let podUID = 'owned-relay-uid', boundPort = 17777;
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, async args => JSON.stringify({ metadata: { uid: args.includes('capacity-synthetic-1') ? podUID : 'other' } }), async (args, port, localPort) => {
+    expect(port).toBeUndefined();
+    const record = { args, localPort, alive: true, stopped: false };
+    opened.push(record);
+    return { url: `ws://127.0.0.1:${boundPort}`, stop: () => { record.stopped = true; record.alive = false; }, alive: () => record.alive };
+  });
+  const first = { url: 'ws://127.0.0.1:17777', stop() { this.stopped = true; }, alive: () => firstAlive, stopped: false };
+  let firstAlive = true;
+  (backend as any).pods.set('capacity-synthetic-1', { uid: 'owned-relay-uid', forward: first, forwardStarted: Date.now() });
+
+  // A live, young forward is left alone.
+  expect(await backend.refreshRelayTransport('capacity-synthetic-1')).toBeUndefined();
+  expect(opened).toHaveLength(0);
+
+  // A dead one is replaced on the same local port and reported with its URL.
+  firstAlive = false;
+  expect(await backend.refreshRelayTransport('capacity-synthetic-1')).toBe('ws://127.0.0.1:17777');
+  expect(opened).toHaveLength(1);
+  expect(opened[0].localPort).toBe(17777);
+  expect(opened[0].args.at(-1)).toBe('pod/capacity-synthetic-1');
+  expect(() => backend.assertTransportAlive()).not.toThrow();
+
+  // An aged one is replaced too, and the old forward is stopped first.
+  expect(await backend.refreshRelayTransport('capacity-synthetic-1', 0)).toBe('ws://127.0.0.1:17777');
+  expect(opened).toHaveLength(2);
+  expect(opened[0].stopped).toBe(true);
+
+  // A replacement on another port, or a replaced Pod, fails closed and stays dead.
+  boundPort = 17778;
+  await expect(backend.refreshRelayTransport('capacity-synthetic-1', 0)).rejects.toThrow('Relay forward moved');
+  expect(opened[2].stopped).toBe(true);
+  expect(() => backend.assertTransportAlive()).toThrow('relay transport exited');
+  boundPort = 17777; podUID = 'replacement-uid';
+  await expect(backend.refreshRelayTransport('capacity-synthetic-1')).rejects.toThrow('ownership');
+  await expect(backend.refreshRelayTransport('not-owned')).rejects.toThrow('not created by this measurement');
+});
+
+import { restartMustRetain } from './strfry-capacity';
+test('only an event the relay accepted before a restart must survive it', () => {
+  expect(restartMustRetain(16, { accepted: true } as any)).toBe(true);
+  // A pre-restart event refused at its deadline was never stored; its absence is not data loss.
+  expect(restartMustRetain(256, { accepted: false } as any)).toBe(false);
+  expect(restartMustRetain(0, { accepted: true } as any)).toBe(false);
+  expect(restartMustRetain(16, undefined)).toBe(false);
+});
+
+test('a failed kubectl command names its verb and a safe category, never its output', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-command-'));
+  try {
+    const script = join(dir, 'kubectl');
+    await writeFile(script, `#!/bin/sh\necho "postgres://user:hunter2@10.0.0.2/db" >&2\necho "command terminated with exit code 3" >&2\nexit 1\n`);
+    await chmod(script, 0o755);
+    const error = await capacityCommand([script, '--context=x', '--request-timeout=30s', '-n', 'ns', 'exec', 'pod', '--', 'true'], undefined, []).catch((e: unknown) => e) as Error;
+    expect(error).toBeInstanceOf(SafeDiagnostic);
+    expect(error.message).toBe('Capacity Kubernetes command failed: exec (exit code 3; diagnostics withheld)');
+    expect(error.message).not.toContain('hunter2');
+    await writeFile(script, `#!/bin/sh\necho 'Error from server (NotFound): pods "x" not found' >&2\nexit 1\n`);
+    expect(((await capacityCommand([script, '-n', 'ns', 'get', 'pod', 'x'], undefined, []).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: get (NotFound; diagnostics withheld)');
+    await writeFile(script, `#!/bin/sh\necho 'something unexpected' >&2\nexit 1\n`);
+    expect(((await capacityCommand([script, 'logs', 'x'], undefined, []).catch((e: unknown) => e)) as Error).message).toBe('Capacity Kubernetes command failed: logs (unclassified; diagnostics withheld)');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a replaced forward is rebound only after the old kubectl has released its port', async () => {
+  const events: string[] = [];
+  let attempts = 0;
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, async () => JSON.stringify({ metadata: { uid: 'owned-relay-uid' } }), async (_args, _port, localPort) => {
+    attempts++;
+    events.push('bind');
+    // The first rebind still races an unreleased listener; the retry succeeds.
+    if (attempts === 1) throw new SafeDiagnostic('Private benchmark port-forward did not become ready');
+    return { url: `ws://127.0.0.1:${localPort}`, stop() {}, alive: () => true };
+  });
+  let release!: () => void;
+  const old = { url: 'ws://127.0.0.1:17777', stop: () => { events.push('stop'); }, alive: () => false, exited: new Promise<void>(resolve => { release = () => { events.push('exited'); resolve(); }; }) };
+  (backend as any).pods.set('capacity-synthetic-1', { uid: 'owned-relay-uid', forward: old, forwardStarted: Date.now() });
+  const refreshed = backend.refreshRelayTransport('capacity-synthetic-1');
+  await Bun.sleep(20);
+  expect(events).toEqual(['stop']);
+  release();
+  expect(await refreshed).toBe('ws://127.0.0.1:17777');
+  expect(events).toEqual(['stop', 'exited', 'bind', 'bind']);
+});
+
+import { readFile } from 'node:fs/promises';
+test('a transient API failure on a repeatable kubectl command is retried; a real failure is not', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-retry-'));
+  try {
+    const script = join(dir, 'kubectl'), count = join(dir, 'count');
+    // Fails with a gateway disconnect on the first call only.
+    await writeFile(script, `#!/bin/sh\nn=$(cat ${count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${count}\nif [ "$n" -eq 1 ]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi\necho ok\n`);
+    await chmod(script, 0o755);
+    expect(await capacityCommand([script, '-n', 'ns', 'get', 'pod', 'x'], undefined, [1])).toBe('ok');
+    expect((await readFile(count, 'utf8')).trim()).toBe('2');
+    // create is not repeatable: one attempt only.
+    await rm(count);
+    await expect(capacityCommand([script, '-n', 'ns', 'create', '-f', '-'], '{}', [1])).rejects.toThrow('create (connection lost');
+    expect((await readFile(count, 'utf8')).trim()).toBe('1');
+    // A command that ran and failed inside the Pod is a result, not a transport fault.
+    await writeFile(script, `#!/bin/sh\nn=$(cat ${count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${count}\necho "command terminated with exit code 2" >&2; exit 1\n`);
+    await rm(count);
+    await expect(capacityCommand([script, 'exec', 'x', '--', 'false'], undefined, [1, 1])).rejects.toThrow('exec (exit code 2');
+    expect((await readFile(count, 'utf8')).trim()).toBe('1');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a kubectl wait that reaches its own deadline is a result, not an API fault', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-wait-'));
+  try {
+    const script = join(dir, 'kubectl'), count = join(dir, 'count');
+    await writeFile(script, `#!/bin/sh\nn=$(cat ${count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${count}\necho "error: timed out waiting for the condition on pods/x" >&2; exit 1\n`);
+    await chmod(script, 0o755);
+    await expect(capacityCommand([script, '-n', 'ns', 'wait', '--for=delete', 'pod/x'], undefined, [1, 1])).rejects.toThrow('wait (timeout');
+    expect((await readFile(count, 'utf8')).trim()).toBe('1');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('the restart signal is sent once: a retry would kill the restarted relay again', async () => {
+  const calls: { args: string[]; retries?: readonly number[] }[] = [];
+  const pod = (restartCount: number) => ({ metadata: { name: 'capacity-synthetic-1', uid: 'u' }, status: { containerStatuses: [{ restartCount, state: { running: {} } }] } });
+  let restarted = false;
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, async (args: string[], _input?: string, retries?: readonly number[]) => {
+    calls.push({ args, retries });
+    if (args.includes('kill -TERM 1')) { restarted = true; return ''; }
+    return JSON.stringify(pod(restarted ? 1 : 0));
+  }, async () => ({ url: 'ws://127.0.0.1:17777', stop() {}, alive: () => true }));
+  (backend as any).pods.set('capacity-synthetic-1', { uid: 'u' });
+  await backend.restart('capacity-synthetic-1', 2, 1);
+  const kill = calls.find(call => call.args.includes('kill -TERM 1'));
+  expect(kill?.retries).toEqual([]);
+});
+
+test('a relay that crashed and restarted in place is not passed off as a cut forward', async () => {
+  let restartCount = 0;
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, async () => JSON.stringify({ metadata: { uid: 'owned-relay-uid' }, status: { containerStatuses: [{ restartCount, state: { running: {} } }] } }),
+    async (_args, _port, localPort) => ({ url: `ws://127.0.0.1:${localPort}`, stop() {}, alive: () => true }));
+  const dead = { url: 'ws://127.0.0.1:17777', stop() {}, alive: () => false };
+  (backend as any).pods.set('capacity-synthetic-1', { uid: 'owned-relay-uid', forward: dead, forwardStarted: Date.now(), restarts: 0 });
+  // Same UID, but the container restarted: its cache and plugin state are gone.
+  restartCount = 1;
+  await expect(backend.refreshRelayTransport('capacity-synthetic-1')).rejects.toThrow('Benchmark relay restarted outside the restart case');
+  restartCount = 0;
+  expect(await backend.refreshRelayTransport('capacity-synthetic-1')).toBe('ws://127.0.0.1:17777');
+});
+
+test('a database primary whose container restarted is refused like a replaced primary', async () => {
+  let restartCount = 0;
+  const execute = async (args: string[]) => JSON.stringify({ metadata: { uid: 'primary-uid' }, status: { podIP: '10.0.0.2', containerStatuses: [{ name: 'postgres', restartCount }] } });
+  const backend = new KubernetesCapacity(config, { ...fullMatrix, ...matrix } as any, execute, async (_args, _port, localPort) => ({ url: `ws://127.0.0.1:${localPort}`, stop() {}, alive: () => true }));
+  (backend as any).databasePrimary = { name: 'postgres-2', uid: 'primary-uid', address: '10.0.0.2', restarts: 0 };
+  (backend as any).databaseForward = { url: 'ws://127.0.0.1:15432', stop() {}, alive: () => false };
+  (backend as any).databaseForwardArgs = ['kubectl', '-n', 'postgres-clusters'];
+  restartCount = 2;
+  await expect(backend.refreshDatabaseTransport({ idle: true })).rejects.toThrow('CNPG primary changed');
+});
+
+test('only wait\'s own deadline is final; a gateway timeout during a wait is retried', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'capacity-wait-gateway-'));
+  try {
+    const script = join(dir, 'kubectl'), count = join(dir, 'count');
+    await writeFile(script, `#!/bin/sh\nn=$(cat ${count} 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${count}\nif [ "$n" -eq 1 ]; then echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; fi\necho ok\n`);
+    await chmod(script, 0o755);
+    expect(await capacityCommand([script, '-n', 'ns', 'wait', '--for=delete', 'pod/x'], undefined, [1])).toBe('ok');
+    expect((await readFile(count, 'utf8')).trim()).toBe('2');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

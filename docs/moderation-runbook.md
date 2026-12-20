@@ -715,6 +715,27 @@ injected into the relay image. The current destination matrix describes 2 CPU /
 1 GiB relay limits and 2 CPU / 8 GiB database limits; update it only with actual
 reviewed deployment readbacks.
 
+The destination matrix sizes the cache cases from the deployment, not from the
+relay's cache limit of 4096 entries and 16 MiB. A cache case counts history only
+from samples the relay accepted, and admission refuses a room long before 4096
+events: the 2026-12-19 production run first refused at 61. A 4096-entry working
+set can never be reached there, and with one community mapped the deployed cache
+never fills or evicts. Calibration keeps one relay per case, so the history it
+accepted across points is what that relay's cache held; it must exceed the
+matrix's 64 entries and 2 MiB, at least one full room. The largest fixture control
+event is about 16.9 KB, measured: control editions are NIP-44 encrypted once. A
+replay starts a fresh relay at every point, so its cache never holds that sum.
+Its cache cases show only admission up to the contract's boundary and refusal one
+past it, whichever bound (history count or byte maximum) refuses first. They count
+as measured once bracketing has converged there.
+The contract builder refuses a contract whose maxima exceed the matrix's working
+sets, and records both with `communities: 1`. Nothing in production reads that
+field or limits the number of mapped communities, so this condition is a process
+control. When installing a contract, confirm that `MODERATION_COMMUNITY_ORGS` maps
+exactly one community. Before mapping more, raise both working sets to the
+per-room bound times their number and calibrate again. The disposable Docker matrix keeps
+the larger working set.
+
 Supply `CAPACITY_DATABASE_URL` using approved private credential tooling, without
 printing it or storing it in the metadata JSON. Only its credentials, database
 and permitted TLS setting are used: its hostname and port are replaced with the
@@ -752,8 +773,68 @@ proof of identical performance.
 Review all raw cases, unsupported outcomes, latency and late-work observations,
 resource contention, schema/source evidence and the separate controller model
 before deriving candidate bounds. Target checks do not establish the production
-controller/intervention assumptions or certify the envelope. Do not edit false
-provenance bits or convert synthetic calibration into public admission evidence.
+controller/intervention assumptions or certify the envelope. Do not edit
+provenance flags by hand or convert synthetic calibration into public admission
+evidence.
+
+Build a candidate contract only with `scripts/fixtures/capacity-contract.ts`,
+from one destination run's `measurement-report.json` and
+`destination-observations.json`:
+
+```sh
+bun scripts/fixtures/capacity-contract.ts measurement-report.json destination-observations.json \
+  scripts/fixtures/capacity-matrix-destination.json /private/path/contract.json \
+  --pause=N --warning=N --reserve=N --max-sample-age-ms=30000 --reviewer=NAME --review=https://...
+```
+
+It refuses unless the readbacks show the deployed relay image and resources,
+matching but separate storage, the measured database image, and an isolated,
+empty and unprivileged benchmark database. It also refuses unless every case was
+measured, the matrix is the one the run used, and the pause is at or below the
+usable maximum. The usable maximum is the summary candidate or, if lower, the highest
+passing history minus reserve, in-flight and one, because the validator refuses an
+unmeasured history maximum. `--reviewer` and
+`--review` name who reviewed the controller-model assumption, that churn from
+independently authorized actors between operator observations fits within the
+reserve, and where that review is recorded. Only then does it set
+`destinationMatched` and `controllerModelVerified`, the two flags the production
+validator requires. The run is otherwise unchanged, and the contract keeps the
+raw run's hash. The history maximum is pause plus reserve plus measured
+in-flight plus one. The other maxima and the observed latency are the highest
+passing values at or below that history. The worker observes every 5 seconds,
+so 30 seconds tolerates several missed observations. `--max-sample-age-ms` may
+not exceed 60000. Flags must be decimal and given once. The attestation records
+hashes of both the raw report and the readbacks it relied on, and the tool prints
+the stream and rekey-event maxima for the pre-open checks. The output must be an
+absolute path outside this public checkout. It is written once with mode 0600 and
+never overwritten.
+
+The calibration fixture stores one rekey event per room, so a contract allows one
+recorded rekey event. Production counts events, not rotations, and a root
+rotation sends one event per 120 key recipients. A room can therefore complete
+one rotation for at most 120 recipients. A larger first rotation, or any second
+rotation, stops part way, leaves the rekey pending and closes chat until an
+operator intervenes. Nothing deletes `moderation.rekey_events`, so this lasts until
+a calibration that measures more rekey events supplies a new contract. Check the
+room's key recipient count before opening it.
+
+Streams are bounded the same way. A room holds a control, a rekey and a guestbook
+stream per held root, plus one chat stream per public channel per held root:
+`3R + C*R` for `R` roots and `C` public channels. The fixture adds one chat stream
+per history event up to the matrix's 32 channels, so the contract's
+`maxima.streamCount` depends on its history maximum: about 34 once that maximum is
+32 or more, and less below it. Read it from the built contract, then check the
+mapped community's public channel count: `C <= maxima.streamCount / R - 3`. With 34
+and one root that is 31 channels; after the one permitted rotation, 14. Above
+`maxima.streamCount` the room pauses and stays paused until a new calibration.
+
+A contract is bound to the image source it was measured on. Keep the deployed
+images unchanged from calibration until the contract is installed; a rebuild from
+a later commit has a different `MODERATION_SOURCE_SHA`, and the contract stops
+loading, which closes public mutation. Rebuilding a contract with any different
+input, including the reviewer, changes its hash, so rooms observe
+`capacity_contract_changed` and need the reviewed operator resume.
+
 With an independently reviewed candidate contract, repeat on a **new empty,
 migrated benchmark database** using `CAPACITY_MODE=entrypoint` and
 `CAPACITY_CONTRACT_FILE`. That phase invokes the unchanged image's real policy

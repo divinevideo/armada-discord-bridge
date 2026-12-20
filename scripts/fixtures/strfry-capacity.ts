@@ -45,8 +45,13 @@ export function validateMatrix(value: unknown): CapacityMatrix {
 }
 
 /** Every counted history item is a distinct valid owner edition in a contiguous chain. */
-export function capacityFixture(historyCount: number, options: { label?: string; roots?: number; channels?: number; large?: boolean } = {}) {
+export function capacityFixture(historyCount: number, options: { startedAt?: number; label?: string; roots?: number; channels?: number; large?: boolean } = {}) {
   if (!Number.isSafeInteger(historyCount) || historyCount < 0 || historyCount > 4095) throw new SafeDiagnostic("Invalid history count");
+  // Fixed historical dates eventually fail strfry's age check before reaching policy.
+  // Use one UTC day per run so the signed fixtures are reproducible across midnight.
+  const dayStart = Math.floor((options.startedAt ?? Date.now()) / 86_400_000) * 86_400;
+  const historyStart = dayStart - 86_400;
+  const messageStartMs = (dayStart - 3_600) * 1_000;
   const label = options.label ?? "fixture", ownerKey = seed(label + ":owner"), memberKey = seed(label + ":member");
   const owner = getPublicKey(ownerKey), member = getPublicKey(memberKey), ownerSalt = seed(label + ":salt"), id = communityIdOf(hex32(owner), ownerSalt);
   const rootCount = options.roots ?? 1;
@@ -69,7 +74,7 @@ export function capacityFixture(historyCount: number, options: { label?: string;
     const metadata = options.large && index >= channelCount;
     const entity = metadata ? community.id : channels[index < channelCount ? index : 0];
     const previous = heads.get(bytesToHex(entity)), version = (previous?.version ?? 0n) + 1n;
-    const common = { actorPubkey: owner, version, prevHash: previous?.hash, createdAtSecs: 1700000000 + index };
+    const common = { actorPubkey: owner, version, prevHash: previous?.hash, createdAtSecs: historyStart + index };
     const rumor = metadata ? buildMetadataEdition(id, { name: "Synthetic capacity fixture", description: "x".repeat(10000), relays: ["wss://relay.example"] }, common) : buildChannelEdition(entity, { name: "synthetic-" + index, private: false }, common);
     heads.set(bytesToHex(entity), { version, hash: editionHash(entity, version, previous?.hash, new TextEncoder().encode(rumor.content)) });
     const group = controlGroups[index % rootCount];
@@ -81,8 +86,8 @@ export function capacityFixture(historyCount: number, options: { label?: string;
   const folded = controlState(policy).folded;
   if (folded.incomplete.length || new Set(controlEvents.map((e) => e.id)).size !== historyCount || controlEvents.some((e) => !verifyEvent(e))) throw new SafeDiagnostic("Capacity fixture failed contiguous valid history validation");
   const channelId = bytesToHex(channels[0]), chat = channelGroupKey(community.root, channels[0], community.rootEpoch);
-  const message = (sequence: number) => sealed(buildRumor({ pubkey: member, kind: 9, content: "Synthetic capacity message " + sequence, tags: channelBindingTags(channelId, community.rootEpoch), ms: 1701000000000 + sequence }), chat, memberKey);
-  const rekey = (sequence = 0) => sealed(buildRekeyRumors(owner, { scope: { kind: "root" }, newEpoch: community.rootEpoch + 1n, prevEpoch: community.rootEpoch, prevCommit: bytesToHex(epochKeyCommitment(community.rootEpoch, community.root)) }, [], 1701000000000 + sequence)[0], rekeyGroup, ownerKey);
+  const message = (sequence: number) => sealed(buildRumor({ pubkey: member, kind: 9, content: "Synthetic capacity message " + sequence, tags: channelBindingTags(channelId, community.rootEpoch), ms: messageStartMs + sequence }), chat, memberKey);
+  const rekey = (sequence = 0) => sealed(buildRekeyRumors(owner, { scope: { kind: "root" }, newEpoch: community.rootEpoch + 1n, prevEpoch: community.rootEpoch, prevCommit: bytesToHex(epochKeyCommitment(community.rootEpoch, community.root)) }, [], messageStartMs + sequence)[0], rekeyGroup, ownerKey);
   return { policy, streams, message, rekey, append: () => makeEdition(historyCount), historyBytes: Buffer.byteLength(JSON.stringify(controlEvents)), fixtureHash: hash(JSON.stringify(controlEvents)), verifyChain: () => controlState(policy).folded.incomplete.length === 0 };
 }
 
@@ -129,6 +134,11 @@ export function capacityCalibrationLauncher(configPath = "/capacity/calibration.
   return `import { readFileSync } from 'node:fs';\nimport postgres from '/opt/divine/node_modules/postgres/src/index.js';\nimport { runPlugin } from '/opt/divine/packages/moderation/src/strfryPlugin.ts';\nimport { PolicyStore } from '/opt/divine/packages/moderation/src/policyStore.ts';\nconst sql=postgres(process.env.MODERATION_DATABASE_URL,{max:1,onnotice:()=>{}});\nconsole.error(JSON.stringify({type:'capacity_calibration_launcher',pid:process.pid,synthetic:true}));\ntry{await runPlugin(process.stdin,line=>new Promise((resolve,reject)=>process.stdout.write(line,e=>e?reject(e):resolve())),(event,signal)=>{const data=JSON.parse(readFileSync(${JSON.stringify(configPath)},'utf8'));const store=new PolicyStore(sql,{capacity:{communities:new Map(data.communities),contract:data.contract},onAdmissionTiming:timing=>console.error(JSON.stringify({type:'moderation_admission_timing',eventId:event.id,...timing}))});return store.admit(event,signal);});}finally{await sql.end({timeout:1});}\n`;
 }
 
+/** A restart must retain only what the relay stored. The pre-restart event can
+ * be refused at the admission deadline, and an absent refused event is not loss. */
+export function restartMustRetain(historyCount: number, beforeRestart: Pick<CapacitySample, "accepted"> | undefined): boolean {
+  return historyCount > 0 && beforeRestart?.accepted === true;
+}
 export function expectedCapacityAcceptance(id: CapacityCaseId, historyCount: number): boolean {
   return !["plugin_failure", "external_timeout", "sql_timeout"].includes(id) && (historyCount > 0 || id === "append" || id === "rekey");
 }
@@ -159,6 +169,19 @@ export function summarizeCapacity(report: CapacityMeasurementReport, urgentReser
       unsafeOutcomes: entry.samples.filter(sample => sample.unsafeEffect || sample.lateDatabaseWrite || !sample.okReceived).length })) };
 }
 
+/**
+ * Whether a cache case reached its pressure. Calibration keeps one relay per case,
+ * so the accepted points are what its cache held, and their sum must exceed the
+ * matrix's working set. A replay starts a fresh relay at every point, so no sum is
+ * ever held. It can show only admission up to the contract's boundary and refusal
+ * one past it, whichever bound (history count or bytes) refuses first, so it is
+ * measured once bracketing has converged there.
+ */
+export function cachePressureReached(kind: "entries" | "bytes", points: { count: number; bytes: number }[], matrix: Pick<CapacityMatrix, "cacheEntryWorkingSet" | "cacheByteWorkingSet">, replay: { previousPass?: number; bracketFailure?: number } | undefined): boolean {
+  if (replay) return replay.previousPass !== undefined && replay.bracketFailure !== undefined && replay.bracketFailure - replay.previousPass <= 1;
+  const total = points.reduce((sum, point) => sum + (kind === "entries" ? point.count : point.bytes), 0);
+  return total > (kind === "entries" ? matrix.cacheEntryWorkingSet : matrix.cacheByteWorkingSet);
+}
 export function capacityContractForEntrypoint(value: unknown, identity: { imageId: string; sourceSha: string; platform: string }) {
   if (!value || typeof value !== "object" || (value as { imageId?: unknown }).imageId !== identity.imageId) throw new Error("Reviewed entrypoint contract image identity mismatch");
   return validateCapacityContract(value, identity);
@@ -391,8 +414,10 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
       const port = (await docker("port", name, "7777/tcp")).split(":").at(-1);
       relayUrl = `ws://127.0.0.1:${port}`;
       }
-      const port = new URL(relayUrl).port;
-      await ready(port);
+      return connect(name, relayUrl);
+    }
+    async function connect(name: string, relayUrl: string) {
+      await ready(new URL(relayUrl).port);
       const publisher = await socket(relayUrl), subscriber = await socket(relayUrl); sockets.push(publisher.ws, subscriber.ws);
       const subscription = crypto.randomUUID(); subscriber.ws.send(JSON.stringify(["REQ", subscription, { kinds: [1059] }]));
       await until(() => subscriber.messages.some((m) => m[0] === "EOSE" && m[1] === subscription) ? true : undefined, 5000);
@@ -400,8 +425,16 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
     }
     let sequence = 0;
     async function effect(id: string) { return Number((await sql!`SELECT count(*) AS count FROM (SELECT event_id FROM moderation.carriers WHERE event_id=${id} UNION ALL SELECT event_id FROM moderation.accepted_control WHERE event_id=${id} UNION ALL SELECT event_id FROM moderation.rekey_events WHERE event_id=${id}) q`)[0].count) > 0; }
-    async function sample(instance: Awaited<ReturnType<typeof start>>, f: ReturnType<typeof capacityFixture>, id: CapacityCaseId, expectedAccept: boolean, event: NostrEvent, inFlight = 1, gate?: ReturnType<typeof rendezvous>, holdLockMs?: number): Promise<CapacitySample> {
+    // Samples that may be using the controller's SQL sessions. An aged database
+    // forward is replaced only when the preparing sample is the only one.
+    let activeSamples = 0;
+    async function sample(...args: Parameters<typeof measureSample>): Promise<CapacitySample> {
+      activeSamples++;
+      try { return await measureSample(...args); } finally { activeSamples--; }
+    }
+    async function measureSample(instance: Awaited<ReturnType<typeof start>>, f: ReturnType<typeof capacityFixture>, id: CapacityCaseId, expectedAccept: boolean, event: NostrEvent, inFlight = 1, gate?: ReturnType<typeof rendezvous>, holdLockMs?: number): Promise<CapacitySample> {
       const prepare = async () => {
+        await kube?.refreshDatabaseTransport({ idle: activeSamples === 1 });
         kube?.assertTransportAlive();
         await sql!`UPDATE moderation.community_policy SET payload=jsonb_set(payload,'{validUntil}',${sql!.json(Date.now()+120000)}) WHERE community_id=${f.policy.communityId}`;
         const measuredPolicy = await store.getPolicy(f.policy.communityId);
@@ -464,10 +497,13 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
         const points = [...matrix.historyPoints];
         for (let pointIndex = 0; pointIndex < points.length; pointIndex++) {
           const count = points[pointIndex];
-          const f = capacityFixture(count, { label: `${entry.id}:${count}`, roots: entry.id === "held_roots" || entry.id === "rekey" ? matrix.heldRoots : 1, channels: entry.id === "stream_growth" ? matrix.channels : 1, large: entry.id === "cache_bytes" });
+          const f = capacityFixture(count, { startedAt: report.startedAt, label: `${entry.id}:${count}`, roots: entry.id === "held_roots" || entry.id === "rekey" ? matrix.heldRoots : 1, channels: entry.id === "stream_growth" ? matrix.channels : 1, large: entry.id === "cache_bytes" });
           fixtureHashes.push(f.fixtureHash); communities.push([f.policy.communityId, "synthetic-capacity"]);
           await writeFile(join(directory, "calibration.json"), JSON.stringify({ contract: synthetic, communities }));
           if (kube) await kube.updateFixtures(directory);
+          // No sample is active between history points, so a database forward that
+          // died since the last sample is replaced before this point's own SQL.
+          await kube?.refreshDatabaseTransport({ idle: true });
           await store.install(f.policy, f.streams, 0);
           // A reviewed entrypoint replay uses normal operator observations,
           // taken by sample() before each send, never the calibration seed or
@@ -481,9 +517,13 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
             if (instance) { instance.publisher.ws.close(); instance.subscriber.ws.close(); await removeRelay(instance.name); }
             instance = await start(entry.id);
           }
-          let beforeRestart: NostrEvent | undefined;
-          if (entry.id === "warm" || entry.id === "restart") { beforeRestart = f.message(sequence++); const warm = await sample(instance, f, entry.id, count > 0, beforeRestart); entry.samples.push(warm); }
-          if (entry.id === "restart") { instance.publisher.ws.close(); instance.subscriber.ws.close(); const restartedUrl = kube ? await kube.restart(instance.name) : (await docker("restart", instance.name), `ws://127.0.0.1:${(await docker("port", instance.name, "7777/tcp")).split(":").at(-1)}`); const port = new URL(restartedUrl).port; await ready(port); const publisher = await socket(`ws://127.0.0.1:${port}`), subscriber = await socket(`ws://127.0.0.1:${port}`); sockets.push(publisher.ws, subscriber.ws); subscriber.ws.send(JSON.stringify(["REQ", "after-restart", { kinds: [1059] }])); await until(() => subscriber.messages.some((m) => m[0] === "EOSE") ? true : undefined, 5000); instance = { name: instance.name, publisher, subscriber }; if (count > 0 && beforeRestart && !await publisher.query(beforeRestart.id)) throw new SafeDiagnostic("Accepted carrier lost across actual relay restart"); }
+          // Between history points no sample holds this relay's sockets, so a
+          // forward the Kubernetes API has cut, or is about to, can be replaced.
+          const refreshedUrl = kube ? await kube.refreshRelayTransport(instance.name) : undefined;
+          if (refreshedUrl) { instance.publisher.ws.close(); instance.subscriber.ws.close(); instance = await connect(instance.name, refreshedUrl); }
+          let beforeRestart: NostrEvent | undefined, warmBeforeRestart: CapacitySample | undefined;
+          if (entry.id === "warm" || entry.id === "restart") { beforeRestart = f.message(sequence++); warmBeforeRestart = await sample(instance, f, entry.id, count > 0, beforeRestart); entry.samples.push(warmBeforeRestart); }
+          if (entry.id === "restart") { instance.publisher.ws.close(); instance.subscriber.ws.close(); const restartedUrl = kube ? await kube.restart(instance.name) : (await docker("restart", instance.name), `ws://127.0.0.1:${(await docker("port", instance.name, "7777/tcp")).split(":").at(-1)}`); const port = new URL(restartedUrl).port; await ready(port); const publisher = await socket(`ws://127.0.0.1:${port}`), subscriber = await socket(`ws://127.0.0.1:${port}`); sockets.push(publisher.ws, subscriber.ws); subscriber.ws.send(JSON.stringify(["REQ", "after-restart", { kinds: [1059] }])); await until(() => subscriber.messages.some((m) => m[0] === "EOSE") ? true : undefined, 5000); instance = { name: instance.name, publisher, subscriber }; if (restartMustRetain(count, warmBeforeRestart) && !await publisher.query(beforeRestart!.id)) throw new SafeDiagnostic("Accepted carrier lost across actual relay restart"); }
           for (let rep = 0; rep < matrix.repetitions; rep++) {
             if (entry.id === "cold" && rep > 0) { instance.publisher.ws.close(); instance.subscriber.ws.close(); await removeRelay(instance.name); instance = await start(entry.id); }
             const event = entry.id === "append" ? f.append() : entry.id === "rekey" ? f.rekey(sequence++) : f.message(sequence++);
@@ -503,8 +543,8 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
           }
           if (bracketFailure !== undefined && previousPass !== undefined && bracketFailure - previousPass <= 1) break;
         }
-        const generatedCount = [...pressure.values()].reduce((n, point) => n + point.count, 0), generatedBytes = [...pressure.values()].reduce((n, point) => n + point.bytes, 0);
-        const limits = entry.id === "cache_entries" && generatedCount <= matrix.cacheEntryWorkingSet ? "cache entry pressure not reached" : entry.id === "cache_bytes" && generatedBytes <= matrix.cacheByteWorkingSet ? "cache byte pressure not reached" : entry.samples.some((s) => s.innerAdmissionMs === null && !s.innerNotStarted) ? "inner timing unavailable or concurrent attribution ambiguous" : undefined;
+        const reached = (kind: "entries" | "bytes") => cachePressureReached(kind, [...pressure.values()], matrix, entrypointContract ? { previousPass, bracketFailure } : undefined);
+        const limits = entry.id === "cache_entries" && !reached("entries") ? "cache entry pressure not reached" : entry.id === "cache_bytes" && !reached("bytes") ? "cache byte pressure not reached" : entry.samples.some((s) => s.innerAdmissionMs === null && !s.innerNotStarted) ? "inner timing unavailable or concurrent attribution ambiguous" : undefined;
         entry.status = limits ? "unsupported" : "measured"; entry.reason = limits;
         if (instance) { await writeFile(join(output, entry.id + "-relay.log"), await relayLogs(instance.name)); }
       } catch (error) { entry.status = "unsupported"; entry.reason = interrupted ? "interrupted before completion" : caseFailureReason(error, !!kube); }
@@ -521,7 +561,8 @@ export async function measureCapacity(matrix: CapacityMatrix): Promise<CapacityM
       await writeFile(join(output, "summary.json"), JSON.stringify(summarizeCapacity(report, process.env.CAPACITY_URGENT_RESERVE ? Number(process.env.CAPACITY_URGENT_RESERVE) : undefined), null, 2) + "\n");
       await writeFile(join(output, "report.sha256"), artifact.hash + "\n");
       await writeFile(join(output, "mode.json"), JSON.stringify({ mode: calibration ? "synthetic-library-calibration" : "actual-deployed-entrypoint", certified: false, note: "No deployment/controller/resource certification is inferred. Raw errors and unsupported cases are retained." }, null, 2) + "\n");
-      if (kube) await writeFile(join(output, "destination-observations.json"), JSON.stringify(kube.evidence, null, 2) + "\n");
+      // The run identity ties these readbacks to this run's report for the contract builder.
+      if (kube) await writeFile(join(output, "destination-observations.json"), JSON.stringify({ ...kube.evidence, measurement: { startedAt: report.startedAt, matrixHash: report.matrixHash } }, null, 2) + "\n");
     }), failure !== undefined, stopInterruptCleanup, noteSuppressed);
   }
 

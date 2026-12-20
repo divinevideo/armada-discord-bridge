@@ -15,7 +15,7 @@ export interface DatabaseObservation {
 }
 type Json = Record<string, any>;
 type Resources = Pick<CapacityMatrix, 'cpu' | 'memoryBytes' | 'databaseCpu' | 'databaseMemoryBytes'>;
-export type Run = (args: string[], input?: string) => Promise<string>;
+export type Run = (args: string[], input?: string, retryDelaysMs?: readonly number[]) => Promise<string>;
 /**
  * An error whose message is a fixed string authored by this harness, so it can
  * be recorded as a case's reason without leaking anything. Everything else
@@ -24,7 +24,10 @@ export type Run = (args: string[], input?: string) => Promise<string>;
  * failure collapsed into one opaque reason and an operator could not tell a
  * configuration error from a cluster fault.
  */
-export class SafeDiagnostic extends Error {}
+export class SafeDiagnostic extends Error {
+  /** Set when kubectl wait reached its own --timeout, which is an answer rather than a fault. */
+  waitDeadline?: boolean;
+}
 function need(condition: unknown, message: string): asserts condition { if (!condition) throw new SafeDiagnostic(message); }
 export function destinationConfig(value: unknown): DestinationConfig {
   const c = value as DestinationConfig;
@@ -187,25 +190,76 @@ export function destinationTimingLog(text: string): string {
 export function childEnvironment(env: Record<string, string | undefined> = process.env): Record<string, string> {
   return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !entry[0].startsWith('CAPACITY_')));
 }
-export async function capacityCommand(args: string[], input?: string): Promise<string> {
+const KUBECTL_VERBS = ['get', 'exec', 'logs', 'create', 'delete', 'wait', 'top', 'port-forward'];
+// Raw stderr can echo a connection URL or Secret, so a failure is reported only
+// as one of these fixed categories. Earlier entries win.
+const KUBECTL_FAILURES: [RegExp, string][] = [
+  [/command terminated with exit code (\d+)/, 'exit code $1'],
+  [/container not found|is not running|ContainerCreating/i, 'container unavailable'],
+  [/\(NotFound\)|not found/, 'NotFound'],
+  [/\(Forbidden\)|forbidden/i, 'Forbidden'],
+  [/Unauthorized/, 'Unauthorized'],
+  [/TooManyRequests|rate limit/i, 'TooManyRequests'],
+  [/ServiceUnavailable|503 Service/, 'ServiceUnavailable'],
+  [/InternalError|500 Internal/, 'InternalError'],
+  [/timed out|timeout|deadline exceeded/i, 'timeout'],
+  [/connection refused/i, 'connection refused'],
+  [/\bEOF\b|connection reset|broken pipe/i, 'connection lost'],
+];
+export function kubectlFailure(args: string[], stderr: string): string {
+  const verb = args.find(arg => KUBECTL_VERBS.includes(arg)) ?? 'command';
+  const match = KUBECTL_FAILURES.map(([pattern, label]) => [stderr.match(pattern), label] as const).find(([found]) => found);
+  const category = match ? match[1].replace('$1', match[0]![1] ?? '') : 'unclassified';
+  return `Capacity Kubernetes command failed: ${verb} (${category}; diagnostics withheld)`;
+}
+// Commands that can run again without a second effect: reads, and execs that
+// only check identity or replace an uploaded fixture atomically. The one exec
+// with an effect, the restart signal, opts out with an empty retry list.
+const REPEATABLE_VERBS = ['get', 'logs', 'wait', 'exec'];
+// Faults of the API path (Connect Gateway disconnects, token refresh, throttling),
+// not results of the command itself.
+const TRANSIENT_FAILURES = ['connection lost', 'connection refused', 'timeout', 'ServiceUnavailable', 'InternalError', 'TooManyRequests', 'Unauthorized', 'unclassified'];
+export async function capacityCommand(args: string[], input?: string, retryDelaysMs: readonly number[] = [2000, 5000]): Promise<string> {
+  const verb = args.find(arg => KUBECTL_VERBS.includes(arg));
+  for (let attempt = 0; ; attempt++) {
+    try { return await capacityCommandOnce(args, input); }
+    catch (error) {
+      const category = error instanceof SafeDiagnostic ? error.message.match(/\(([^;]+);/)?.[1] : undefined;
+      // A wait that reaches its own --timeout has answered: the condition did not hold.
+      // A gateway timeout during the wait has not, and is retried like any other.
+      const answered = verb === 'wait' && error instanceof SafeDiagnostic && error.waitDeadline === true;
+      if (attempt >= retryDelaysMs.length || !verb || !REPEATABLE_VERBS.includes(verb) || !category || !TRANSIENT_FAILURES.includes(category) || answered) throw error;
+      await Bun.sleep(retryDelaysMs[attempt]);
+    }
+  }
+}
+async function capacityCommandOnce(args: string[], input?: string): Promise<string> {
+  let result: [string, number, string];
   try {
     const child = Bun.spawn(args, { stdin: input === undefined ? 'ignore' : new Blob([input]), stdout: 'pipe', stderr: 'pipe', env: childEnvironment() });
-    const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited, new Response(child.stderr).text()]);
-    if (code !== 0) throw new Error('process failure');
-    return out.trim();
-  } catch { throw new SafeDiagnostic('Capacity Kubernetes command failed (diagnostics withheld)'); }
+    result = await Promise.all([new Response(child.stdout).text(), child.exited, new Response(child.stderr).text()]);
+  } catch { throw new SafeDiagnostic(kubectlFailure(args, '').replace('(unclassified;', '(spawn failed;')); }
+  const [out, code, stderr] = result;
+  if (code !== 0) {
+    const failure = new SafeDiagnostic(kubectlFailure(args, stderr));
+    failure.waitDeadline = /timed out waiting for the condition/.test(stderr);
+    throw failure;
+  }
+  return out.trim();
 }
 
 export interface Forward {
   url: string; stop(): void;
   /** False once the kubectl process has exited. Optional so test doubles need not model it. */
   alive?(): boolean;
+  /** Settles when the kubectl process has exited and released its local port. */
+  exited?: Promise<unknown>;
 }
 async function discard(reader: { read(): Promise<{ done: boolean }> }) {
   try { while (!(await reader.read()).done); } catch { /* the process is gone */ }
 }
-export async function forward(args: string[], remotePort = 7777): Promise<Forward> {
-  const child = Bun.spawn([...args.slice(0, -1).map(arg => arg.startsWith('--request-timeout=') ? '--request-timeout=0' : arg), 'port-forward', args.at(-1)!, '--address=127.0.0.1', `:${remotePort}`], { stdout: 'pipe', stderr: 'pipe', env: childEnvironment() });
+export async function forward(args: string[], remotePort = 7777, localPort?: number): Promise<Forward> {
+  const child = Bun.spawn([...args.slice(0, -1).map(arg => arg.startsWith('--request-timeout=') ? '--request-timeout=0' : arg), 'port-forward', args.at(-1)!, '--address=127.0.0.1', `${localPort ?? ''}:${remotePort}`], { stdout: 'pipe', stderr: 'pipe', env: childEnvironment() });
   let exited = false; void child.exited.then(() => { exited = true; });
   // kubectl writes "Handling connection for N" to stdout and connection errors
   // to stderr for as long as the forward lives. Nothing read either pipe after
@@ -220,21 +274,26 @@ export async function forward(args: string[], remotePort = 7777): Promise<Forwar
       if (result.done) break;
       text += new TextDecoder().decode(result.value);
       const port = text.match(new RegExp(`Forwarding from 127\\.0\\.0\\.1:(\\d+) -> ${remotePort}`));
-      if (port) { ready = true; void discard(reader); return { url: `ws://127.0.0.1:${port[1]}`, stop: () => child.kill(), alive: () => !exited }; }
+      if (port) { ready = true; void discard(reader); return { url: `ws://127.0.0.1:${port[1]}`, stop: () => child.kill(), alive: () => !exited, exited: child.exited }; }
     }
     throw new SafeDiagnostic('Private benchmark port-forward did not become ready');
   } catch (e) { child.kill(); throw e; }
   finally { if (!ready) reader.releaseLock(); }
 }
 
+const relayRestarts = (pod: Json) => pod?.status?.containerStatuses?.[0]?.restartCount ?? 0;
+const postgresRestarts = (pod: Json) => pod?.status?.containerStatuses?.find((x: Json) => x.name === 'postgres')?.restartCount ?? 0;
 export class KubernetesCapacity {
   readonly config: DestinationConfig;
   readonly evidence: Json = { version: 1, certified: false, controllerModelVerified: false, destinationMatched: false, relayObservations: [] };
-  private databasePrimary?: { name: string; uid: string; address: string };
+  private databasePrimary?: { name: string; uid: string; address: string; restarts: number };
   private databaseForward?: Forward;
+  private databaseForwardArgs?: string[];
+  private databaseForwardStarted = 0;
+  private databaseRefresh?: Promise<void>;
   private closed = false;
-  private pods = new Map<string, { uid: string; forward?: Forward }>();
-  constructor(c: unknown, private matrix: CapacityMatrix, private execute: Run = capacityCommand, private portForward: (args: string[], remotePort?: number) => Promise<Forward> = forward) { this.config = destinationConfig(c); }
+  private pods = new Map<string, { uid: string; forward?: Forward; forwardStarted?: number; restarts?: number }>();
+  constructor(c: unknown, private matrix: CapacityMatrix, private execute: Run = capacityCommand, private portForward: (args: string[], remotePort?: number, localPort?: number) => Promise<Forward> = forward) { this.config = destinationConfig(c); }
   private args() { return ['kubectl', `--context=${this.config.context}`, '--request-timeout=30s', '-n', this.config.namespace]; }
   private async json(args: string[]) { return JSON.parse(await this.execute([...this.args(), ...args, '-o', 'json'])); }
   async prepare() {
@@ -261,7 +320,7 @@ export class KubernetesCapacity {
     const database = primary.spec?.containers?.find((x: Json) => x.name === 'postgres');
     need(primary.status?.podIP && database?.image === cluster.spec.imageName && cpu(database.resources?.limits?.cpu) === this.matrix.databaseCpu && memory(database.resources?.limits?.memory) === this.matrix.databaseMemoryBytes, 'Running CNPG primary does not match expected destination envelope');
     need(typeof primary.metadata?.uid === 'string', 'CNPG primary UID unavailable');
-    this.databasePrimary = { name: cluster.status.currentPrimary, uid: primary.metadata.uid, address: primary.status.podIP };
+    this.databasePrimary = { name: cluster.status.currentPrimary, uid: primary.metadata.uid, address: primary.status.podIP, restarts: postgresRestarts(primary) };
     this.evidence.databaseServerAddress = primary.status.podIP;
     this.evidence.databasePrimaryImageID = primary.status?.containerStatuses?.find((x: Json) => x.name === 'postgres')?.imageID;
     this.evidence.context = c.context; this.evidence.namespace = c.namespace; this.evidence.databaseCluster = { ...c.databaseCluster, image: cluster.spec.imageName, resources: cluster.spec.resources };
@@ -275,10 +334,7 @@ export class KubernetesCapacity {
     need(this.databasePrimary && !this.databaseForward, 'Verified CNPG primary transport required');
     const anchor = this.databasePrimary;
     const args = ['kubectl', `--context=${this.config.context}`, '--request-timeout=30s', '-n', this.config.databaseCluster.namespace];
-    const check = async () => {
-      const pod = JSON.parse(await this.execute([...args, 'get', 'pod', anchor.name, '-o', 'json']));
-      need(pod.metadata?.uid === anchor.uid && pod.status?.podIP === anchor.address, 'CNPG primary changed during transport binding');
-    };
+    const check = () => this.checkDatabasePrimary(args);
     await check();
     const f = await this.portForward([...args, 'pod/' + anchor.name], 5432);
     try {
@@ -289,10 +345,46 @@ export class KubernetesCapacity {
       // A caller supplies credentials, never the destination. Only the owned
       // API-authenticated forward to the verified Pod/UID becomes a SQL endpoint.
       url.hostname = '127.0.0.1'; url.port = endpoint.port;
-      this.databaseForward = f;
+      this.databaseForward = f; this.databaseForwardArgs = args; this.databaseForwardStarted = Date.now();
       this.evidence.controllerTransport = { context: this.config.context, namespace: this.config.databaseCluster.namespace, pod: anchor.name, uid: anchor.uid, address: anchor.address, localHost: '127.0.0.1', remotePort: 5432 };
       return url.toString();
     } catch (error) { f.stop(); throw error; }
+  }
+  private async checkDatabasePrimary(args: string[]) {
+    const anchor = this.databasePrimary!;
+    const pod = JSON.parse(await this.execute([...args, 'get', 'pod', anchor.name, '-o', 'json']));
+    // A restarted postgres container keeps its Pod UID and address but lost every session.
+    need(pod.metadata?.uid === anchor.uid && pod.status?.podIP === anchor.address && postgresRestarts(pod) === anchor.restarts, 'CNPG primary changed during transport binding');
+  }
+  /**
+   * Replace the database forward between samples. The forward runs through the
+   * Kubernetes API (Connect Gateway for production), which ends long-lived
+   * streams after roughly half an hour; a run takes hours. A dead forward is
+   * replaced at once. An aged one is replaced only when no other sample is
+   * using it, because replacing it drops every open SQL session. The
+   * replacement binds the same local port, so the controller's pooled clients
+   * reconnect to the same URL, and it must reach the same verified primary.
+   */
+  refreshDatabaseTransport(options: { idle: boolean; maxAgeMs?: number }): Promise<void> {
+    if (this.databaseRefresh) return this.databaseRefresh;
+    const current = this.databaseForward, args = this.databaseForwardArgs;
+    if (!current || !args) return Promise.resolve();
+    const dead = current.alive?.() === false, aged = Date.now() - this.databaseForwardStarted >= (options.maxAgeMs ?? 15 * 60_000);
+    if (!dead && !(aged && options.idle)) return Promise.resolve();
+    const run = this.acquire(async () => {
+      const port = Number(new URL(current.url).port);
+      await this.checkDatabasePrimary(args);
+      // Keep the stopped forward until a replacement is verified, so a failed
+      // replacement still fails assertTransportAlive and the next refresh retries.
+      const f = await this.rebind(current, local => this.portForward([...args, 'pod/' + this.databasePrimary!.name], 5432, local));
+      try {
+        need(new URL(f.url).port === String(port), 'Database forward moved to another local port');
+        await this.checkDatabasePrimary(args);
+      } catch (error) { f.stop(); throw error; }
+      this.databaseForward = f; this.databaseForwardStarted = Date.now();
+    });
+    this.databaseRefresh = run.finally(() => { this.databaseRefresh = undefined; });
+    return this.databaseRefresh;
   }
   /**
    * Fail fast, with a readable reason, when a long-lived forward has died. The
@@ -388,6 +480,7 @@ export class KubernetesCapacity {
     try { await creation; } finally { this.creations.delete(creation); }
     await this.execute([...this.args(), 'wait', '--for=jsonpath={.status.phase}=Running', `pod/${name}`, '--timeout=180s']);
     const pod = await this.owned(name);
+    this.pods.get(name)!.restarts = relayRestarts(pod);
     const identity = JSON.parse(await this.execute([...this.args(), 'exec', name, '-c', 'relay', '--', 'bun', '-e', "console.log(JSON.stringify({sourceSha:process.env.MODERATION_SOURCE_SHA,platform:process.platform+'/'+(process.arch==='x64'?'amd64':process.arch)}))"]));
     const node = await this.json(['get', 'node', pod.spec.nodeName]);
     verifyRelayReadback(this.config, this.matrix, pod, identity, node);
@@ -406,7 +499,7 @@ export class KubernetesCapacity {
       await this.upload(name, '/capacity/entrypoint.sh', '#!/bin/sh\nexport MODERATION_CAPACITY_CONTRACT_FILE=/capacity/contract.json\nexec /usr/local/bin/relay-policy\n', true);
     }
     await this.upload(name, '/capacity/ready', 'ready\n');
-    const f = await this.portForward([...this.args(), 'pod/' + name]); this.pods.get(name)!.forward = f;
+    const f = await this.portForward([...this.args(), 'pod/' + name]); this.trackRelayForward(name, f);
     return f.url;
   }
   async logs(name: string) { await this.owned(name); return destinationTimingLog(await this.execute([...this.args(), 'logs', name, '-c', 'relay'])); }
@@ -416,9 +509,60 @@ export class KubernetesCapacity {
   private async restartOnce(name: string, attempts: number, intervalMs: number) {
     this.pods.get(name)?.forward?.stop();
     const before = await this.owned(name), count = before.status?.containerStatuses?.[0]?.restartCount ?? 0;
-    await this.execute([...this.args(), 'exec', name, '-c', 'relay', '--', 'sh', '-c', 'kill -TERM 1']).catch(() => {});
-    for (let n = 0; n < attempts; n++) { const pod = await this.owned(name); if ((pod.status?.containerStatuses?.[0]?.restartCount ?? 0) > count && pod.status?.containerStatuses?.[0]?.state?.running) { const f = await this.portForward([...this.args(), 'pod/' + name]); this.pods.get(name)!.forward = f; return f.url; } await Bun.sleep(intervalMs); }
+    // Never retried: killing PID 1 can end the exec stream with an error, and a
+    // repeat would kill the relay that just restarted.
+    await this.execute([...this.args(), 'exec', name, '-c', 'relay', '--', 'sh', '-c', 'kill -TERM 1'], undefined, []).catch(() => {});
+    for (let n = 0; n < attempts; n++) { const pod = await this.owned(name); if ((pod.status?.containerStatuses?.[0]?.restartCount ?? 0) > count && pod.status?.containerStatuses?.[0]?.state?.running) { this.pods.get(name)!.restarts = relayRestarts(pod); const f = await this.portForward([...this.args(), 'pod/' + name]); this.trackRelayForward(name, f); return f.url; } await Bun.sleep(intervalMs); }
     throw new SafeDiagnostic('Benchmark container did not restart with retained data');
+  }
+  /**
+   * Stop a forward and bind its local port again. kubectl keeps listening
+   * until it exits, so an immediate rebind fails with "address already in
+   * use": wait for the exit, then retry a refused bind briefly.
+   */
+  private async rebind(current: Forward, open: (port: number) => Promise<Forward>): Promise<Forward> {
+    const port = Number(new URL(current.url).port);
+    current.stop();
+    await Promise.race([current.exited?.catch(() => {}), Bun.sleep(10_000)]);
+    for (let attempt = 1; ; attempt++) {
+      try { return await open(port); }
+      catch (error) {
+        if (attempt >= 3 || !(error instanceof SafeDiagnostic) || error.message !== 'Private benchmark port-forward did not become ready') throw error;
+        await Bun.sleep(1000);
+      }
+    }
+  }
+  private trackRelayForward(name: string, f: Forward) { const record = this.pods.get(name)!; record.forward = f; record.forwardStarted = Date.now(); }
+  /**
+   * Replace a relay forward that has exited or is old enough that the
+   * Kubernetes API (Connect Gateway for production) is about to end it; the
+   * gateway cuts these streams after about 30 minutes, and most cases reuse
+   * one relay for longer. The caller must hold no open sample on it: the
+   * replacement drops its WebSockets. The new forward binds the same local
+   * port and must reach the same owned Pod UID. Resolves with the URL to
+   * reconnect to, or undefined when the forward was left alone.
+   */
+  refreshRelayTransport(name: string, maxAgeMs = 15 * 60_000): Promise<string | undefined> {
+    return this.acquire(async () => {
+      const record = this.pods.get(name); need(record, 'Pod was not created by this measurement');
+      const current = record.forward;
+      if (!current) return undefined;
+      const dead = current.alive?.() === false, aged = Date.now() - (record.forwardStarted ?? 0) >= maxAgeMs;
+      if (!dead && !aged) return undefined;
+      const port = new URL(current.url).port;
+      // A crashed relay restarts in place with the same UID (restartPolicy Always) and
+      // an empty cache. Measuring on would report a cold relay as warm.
+      need(relayRestarts(await this.owned(name)) === (record.restarts ?? 0), 'Benchmark relay restarted outside the restart case');
+      // The stopped forward stays recorded until a verified replacement exists,
+      // so a failed replacement still fails assertTransportAlive.
+      const f = await this.rebind(current, local => this.portForward([...this.args(), 'pod/' + name], undefined, local));
+      try {
+        need(new URL(f.url).port === port, 'Relay forward moved to another local port');
+        await this.owned(name);
+      } catch (error) { f.stop(); throw error; }
+      this.trackRelayForward(name, f);
+      return f.url;
+    });
   }
   private removals = new Map<string, Promise<void>>();
   /**
