@@ -1,4 +1,4 @@
-FROM oven/bun:1.3.10-slim@sha256:5d5863f35ad9b3acceee8dc134fb2b89f07831129eaeec81af2b19a23dabe3e0 AS deps
+FROM oven/bun:1.3.14-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/concord-core/package.json packages/concord-core/
@@ -14,7 +14,7 @@ RUN bun node_modules/vite/bin/vite.js build packages/portal/web
 FROM deps AS production-deps
 RUN rm -rf node_modules && bun install --ignore-scripts --frozen-lockfile --production
 
-FROM oven/bun:1.3.10-slim@sha256:5d5863f35ad9b3acceee8dc134fb2b89f07831129eaeec81af2b19a23dabe3e0 AS runtime
+FROM oven/bun:1.3.14-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04 AS runtime
 ARG VCS_REF
 ENV MODERATION_SOURCE_SHA=$VCS_REF
 LABEL org.opencontainers.image.source="https://github.com/divinevideo/armada-discord-bridge" \

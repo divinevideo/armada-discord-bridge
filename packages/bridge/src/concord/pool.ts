@@ -123,6 +123,7 @@ export interface RelayLike {
 
 const QUERY_TIMEOUT_MS = 10_000;
 const PUBLISH_TIMEOUT_MS = 8_000;
+const CLOSE_TIMEOUT_MS = 1_000;
 
 /** Bound on the process-wide verified-signature memo; see verifyOnce. */
 const VERIFIED_MAX = 200_000;
@@ -175,6 +176,7 @@ export class RelayPool implements RelayLike {
   }
 
   private readonly conns = new Map<string, AuthedNRelay1>();
+  private closeTask?: Promise<void>;
   private readonly challenges = new Map<string, string>();
   /**
    * The stream pubkeys this pool's own REQs have named as authors. A pool
@@ -249,6 +251,7 @@ export class RelayPool implements RelayLike {
   }
 
   private relay(url: string): AuthedNRelay1 {
+    if (this.closeTask) throw new Error("Relay pool is closed");
     let conn = this.conns.get(url);
     // NRelay1 permanently closes an idle socket after a remote disconnect.
     // Raw replay sessions are not in its REQ registry, so explicitly replace
@@ -431,12 +434,24 @@ export class RelayPool implements RelayLike {
     return () => controller.abort();
   }
 
-  async close(): Promise<void> {
-    openPools.delete(this);
-    this.stopKeyListener();
-    this.challenges.clear();
-    this.authed.clear();
-    await Promise.allSettled([...this.conns.values()].map((conn) => conn.close()));
-    this.conns.clear();
+  close(): Promise<void> {
+    return this.closeTask ??= Promise.resolve().then(async () => {
+      openPools.delete(this);
+      this.stopKeyListener();
+      this.challenges.clear();
+      this.authed.clear();
+      const closing = Promise.allSettled([...this.conns.values()].map((conn) => conn.close()));
+      this.conns.clear();
+
+      // NRelay1 initiates closure and disables reconnects before waiting for
+      // the socket event. A missing event must not hold a startup lease.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, CLOSE_TIMEOUT_MS); });
+      try {
+        await Promise.race([closing, deadline]);
+      } finally {
+        clearTimeout(timer);
+      }
+    });
   }
 }
