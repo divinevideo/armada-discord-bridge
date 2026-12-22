@@ -435,23 +435,30 @@ export class RelayPool implements RelayLike {
   }
 
   close(): Promise<void> {
-    return this.closeTask ??= Promise.resolve().then(async () => {
-      openPools.delete(this);
-      this.stopKeyListener();
-      this.challenges.clear();
-      this.authed.clear();
-      const closing = Promise.allSettled([...this.conns.values()].map((conn) => conn.close()));
-      this.conns.clear();
+    if (this.closeTask) return this.closeTask;
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.closeTask = promise;
+    // Start closing sockets before a pending publication can resume.
+    void this.closeConnections().then(resolve, reject);
+    return promise;
+  }
 
-      // NRelay1 initiates closure and disables reconnects before waiting for
-      // the socket event. A missing event must not hold a startup lease.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, CLOSE_TIMEOUT_MS); });
-      try {
-        await Promise.race([closing, deadline]);
-      } finally {
-        clearTimeout(timer);
-      }
-    });
+  private async closeConnections(): Promise<void> {
+    openPools.delete(this);
+    this.stopKeyListener();
+    this.challenges.clear();
+    this.authed.clear();
+    const closing = Promise.allSettled([...this.conns.values()].map((conn) => conn.close()));
+    this.conns.clear();
+
+    // NRelay1 initiates closure and disables reconnects before waiting for
+    // the socket event. A missing event must not hold a startup lease.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, CLOSE_TIMEOUT_MS); });
+    try {
+      await Promise.race([closing, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

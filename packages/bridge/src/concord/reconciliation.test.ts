@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { nip77 } from 'nostr-tools';
 import { registerStreamKeys } from '@armada-bridge/concord-core';
 import { getPublicKey } from 'nostr-tools/pure';
@@ -75,6 +75,23 @@ test('pool teardown finishes even when a relay close never settles', async () =>
     clearTimeout(deadline);
     finishClose();
     await (cleanup ?? pool.close());
+    relay.server.stop(true);
+  }
+});
+
+test('pool close fences a publish that has yet to reach the relay', async () => {
+  const [event] = events(1);
+  const relay = inventoryServer([]), pool = new RelayPool([relay.url]);
+  try {
+    await pool.queryStrict([{ kinds: [1059] }], { signal: AbortSignal.timeout(1_000) });
+    const send = spyOn(pool['relay'](relay.url).socket, 'send');
+    const publishing = pool.publish(event);
+    const closing = pool.close();
+    await expect(publishing).rejects.toThrow('no relay accepted event');
+    await closing;
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
     relay.server.stop(true);
   }
 });
