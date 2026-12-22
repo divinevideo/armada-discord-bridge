@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { nip77 } from 'nostr-tools';
 import { registerStreamKeys } from '@armada-bridge/concord-core';
 import { getPublicKey } from 'nostr-tools/pure';
@@ -46,6 +46,55 @@ function events(count: number) {
   const sk = generateSecretKey();
   return Array.from({ length: count }, (_, i) => finalizeEvent({ kind: 1059, tags: [], content: `synthetic ${i}`, created_at: 100 }, sk));
 }
+
+test('pool teardown finishes even when a relay close never settles', async () => {
+  const relay = inventoryServer([]);
+  const pool = new RelayPool([relay.url]);
+  let finishClose!: () => void;
+  const pendingClose = new Promise<void>(resolve => { finishClose = resolve; });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let cleanup: Promise<void> | undefined;
+  try {
+    await pool.queryStrict([{ kinds: [1059] }], { signal: AbortSignal.timeout(1_000) });
+    const connection = pool['relay'](relay.url);
+    const closeSocket = connection.close.bind(connection);
+    connection.close = async () => {
+      await closeSocket();
+      await pendingClose;
+    };
+
+    cleanup = pool.close();
+    const finished = await Promise.race([
+      cleanup.then(() => true),
+      new Promise<boolean>(resolve => { deadline = setTimeout(() => resolve(false), 2_500); }),
+    ]);
+    expect(finished).toBe(true);
+    expect(connection.socket.closedByUser).toBe(true);
+    await expect(pool.queryStrict([{ kinds: [1059] }])).rejects.toThrow('Relay pool is closed');
+  } finally {
+    clearTimeout(deadline);
+    finishClose();
+    await (cleanup ?? pool.close());
+    relay.server.stop(true);
+  }
+});
+
+test('pool close fences a publish that has yet to reach the relay', async () => {
+  const [event] = events(1);
+  const relay = inventoryServer([]), pool = new RelayPool([relay.url]);
+  try {
+    await pool.queryStrict([{ kinds: [1059] }], { signal: AbortSignal.timeout(1_000) });
+    const send = spyOn(pool['relay'](relay.url).socket, 'send');
+    const publishing = pool.publish(event);
+    const closing = pool.close();
+    await expect(publishing).rejects.toThrow('no relay accepted event');
+    await closing;
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+    relay.server.stop(true);
+  }
+});
 
 test('completed repairs and publishes release listeners on a reused relay socket', async () => {
   const all = events(2), relay = inventoryServer(all), pool = new RelayPool([relay.url]);
