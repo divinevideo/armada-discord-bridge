@@ -19,7 +19,7 @@ import {
 import { assertEffectCurrent } from "../effectGuard";
 import { NRelay1 } from "@nostrify/nostrify";
 import type { NostrClientMsg, NostrEvent, NostrFilter } from "@nostrify/nostrify";
-import { enumerateInventory, fetchInventory, ReplayAuthError } from "./reconciliation";
+import { enumerateInventory, fetchInventory, releaseRelayListeners, ReplayAuthError } from "./reconciliation";
 import { finalizeEvent, generateSecretKey, getEventHash, verifyEvent } from "nostr-tools/pure";
 
 /** NRelay1 keeps `send` protected; the AUTH fan-out needs it. */
@@ -44,9 +44,7 @@ class AuthedNRelay1 extends NRelay1 {
   async waitForAuth(signal: AbortSignal): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
-        this.socket.removeEventListener("message", check);
-        this.socket.removeEventListener("close", closed);
-        this.socket.removeEventListener("error", closed);
+        releaseRelayListeners(this.socket, check, closed);
         signal.removeEventListener("abort", aborted);
       };
       const finish = (error?: Error) => { cleanup(); error ? reject(error) : resolve(); };
@@ -75,9 +73,7 @@ class AuthedNRelay1 extends NRelay1 {
     if (this.socket.readyState !== WebSocket.OPEN) throw new Error("Relay is not connected");
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
-        this.socket.removeEventListener("message", message);
-        this.socket.removeEventListener("close", closed);
-        this.socket.removeEventListener("error", closed);
+        releaseRelayListeners(this.socket, message, closed);
         signal?.removeEventListener("abort", aborted);
       };
       const finish = (error?: Error) => { cleanup(); error ? reject(error) : resolve(); };
@@ -127,6 +123,7 @@ export interface RelayLike {
 
 const QUERY_TIMEOUT_MS = 10_000;
 const PUBLISH_TIMEOUT_MS = 8_000;
+const CLOSE_TIMEOUT_MS = 1_000;
 
 /** Bound on the process-wide verified-signature memo; see verifyOnce. */
 const VERIFIED_MAX = 200_000;
@@ -179,6 +176,7 @@ export class RelayPool implements RelayLike {
   }
 
   private readonly conns = new Map<string, AuthedNRelay1>();
+  private closeTask?: Promise<void>;
   private readonly challenges = new Map<string, string>();
   /**
    * The stream pubkeys this pool's own REQs have named as authors. A pool
@@ -253,6 +251,7 @@ export class RelayPool implements RelayLike {
   }
 
   private relay(url: string): AuthedNRelay1 {
+    if (this.closeTask) throw new Error("Relay pool is closed");
     let conn = this.conns.get(url);
     // NRelay1 permanently closes an idle socket after a remote disconnect.
     // Raw replay sessions are not in its REQ registry, so explicitly replace
@@ -435,12 +434,31 @@ export class RelayPool implements RelayLike {
     return () => controller.abort();
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closeTask) return this.closeTask;
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.closeTask = promise;
+    // Start closing sockets before a pending publication can resume.
+    void this.closeConnections().then(resolve, reject);
+    return promise;
+  }
+
+  private async closeConnections(): Promise<void> {
     openPools.delete(this);
     this.stopKeyListener();
     this.challenges.clear();
     this.authed.clear();
-    await Promise.allSettled([...this.conns.values()].map((conn) => conn.close()));
+    const closing = Promise.allSettled([...this.conns.values()].map((conn) => conn.close()));
     this.conns.clear();
+
+    // NRelay1 initiates closure and disables reconnects before waiting for
+    // the socket event. A missing event must not hold a startup lease.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, CLOSE_TIMEOUT_MS); });
+    try {
+      await Promise.race([closing, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
