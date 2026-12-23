@@ -273,7 +273,7 @@ A community unban does not send a Discord Guild unban and does not claim the Gui
 
 Explicit closure is available after evidence expiry/deletion for settled actions. Expiry alone never closes audit. Active sanctions, appeals, holds, pending/uncertain effects and live leases block erasure. A continuing ban needs a current verified latest unban, no relay/Concord ban and a fresh independently verified absent Guild restriction when Guild history exists. Observation proof binds stable control/source identity; a new source/control change or pending refresh invalidates it, while unchanged polling timestamps do not. Closure records the approved interval; configuration changes cannot shorten a recorded deadline. Cleanup rechecks eligibility and retains heads, tombstones, immutable execution identity and publication safety references. For recorded Guild history, migration019 also requires a new Discord restriction observation after the audit retention deadline before erasure. A closure-time absence cannot authorize later cleanup. The worker rotates due observations by last-check time so a retained or unknown restriction cannot starve other records. The database guard protects older cleanup code after upgrade; retain it on rollback.
 
-Apply the additive schema with incompatible writers drained. After any lifecycle/hold/reversal/source fence exists, retain its safety records and use a compatible build or roll forward. Never resume audit-at-evidence-expiry cleanup, reset heads, recycle executions, recreate evidence or downgrade to an unfenced writer. Restore the ordering ledgers and execution facts together. Public admission remains closed until a source-matched measured capacity contract and reviewed destination/controller envelope exist; implementation and synthetic calibration do not certify a public launch.
+Apply the additive schema with incompatible writers drained. After any lifecycle/hold/reversal/source fence exists, retain its safety records and use a compatible build or roll forward. Never resume audit-at-evidence-expiry cleanup, reset heads, recycle executions, recreate evidence or downgrade to an unfenced writer. Restore the ordering ledgers and execution facts together. Before opening public traffic, require a source-matched measured capacity contract and a reviewed destination and controller envelope based on native destination measurements.
 
 
 Currently, an open appeal does not independently extend evidence retention
@@ -302,9 +302,9 @@ does not guess it or retroactively expose/erase that evidence.
 
 ## Durable public capacity
 
-Before a room's first capacity configuration, its owner can initialize new
-metadata, channels, roles, grants and invite registry entries through normal
-verified relay admission. This setup path accepts only first editions in root
+On an image without effective capacity limits, the owner of an unconfigured
+room can initialize metadata, channels, roles, grants and invite registry entries
+through normal verified relay admission. This setup path accepts only first editions in root
 epoch zero, up to 16 stored control events and 64 KiB of control history. It
 requires fresh complete policy and an operator observation, no prior capacity
 configuration, no operator pause, no rekeys and no stored message traffic.
@@ -314,7 +314,52 @@ The allowance establishes initial moderation authority without supplying or
 claiming a public traffic capacity certificate. Owner signatures still come
 from the dedicated signer; no owner private key belongs in a workload.
 
-Mount externally reviewed measurement JSON at MODERATION_CAPACITY_CONTRACT_FILE in the relay plugin, worker, portal and standalone public bridge. MODERATION_SOURCE_SHA is bound to the image build revision; validation compares the contract against that source and the actual native platform. MODERATION_COMMUNITY_ORGS supplies the existing approved organization/community scope. With no contract mounted, or one that is missing, invalid or mismatched, the gate applies the built-in limits (`BUILT_IN_CAPACITY_LIMITS` in `packages/moderation/src/publicCapacity.ts`: pause at 40 history events, ceiling 53, reserve 8, at most 64 streams), taken from the 2026-12-19/20 gke-production calibrations. Those calibrations reached only 18 streams, so the 64-stream allowance is unmeasured; it admits 29 public channels through the one permitted rotation. Treat 29 public channels as a ceiling at all times, including when creating channels: a room holds `3R + C*R` streams for R held roots and C public channels, and the gate checks the count before a new channel's streams exist, so the channel that crosses the limit is admitted and the next worker refresh pauses the room. A room paused over the stream limit refuses urgent moderation too, resume fails, and its channels cannot be removed, because deleting one is a control edition the paused gate refuses. The only exit is a contract or build with a higher stream maximum, followed by an operator resume. History is usually the tighter bound: every channel, role, grant, ban and rename is at least one control event, history never shrinks, and the room pauses at 40, so a 29-channel room has about ten events left for everything else. The worker rewrites every stream row under the community policy lock on each refresh (about every 5 seconds, sooner after a control event), and admission waits on that lock, so stream count adds to admission time in a way the calibrations did not measure above 18. Changing these limits changes the contract hash, so a deploy leaves an active room `unknown` with `capacity_contract_changed` until the operator resume below. A stale observation still closes new public mutation. A mounted contract replaces these limits entirely. It can raise the history limits, but it cannot claim more streams than its passing samples reached, so a contract from the 18-stream calibrations allows only 15 public channels with one root. Check the room's `3R + C*R` against the contract's `maxima.streamCount` before mounting one. After an operator has resumed under a newer image, rolling back to an image with different limits needs its own resume with that image's hash, and that resume fails if the room already exceeds the older limits. A rollback before any resume needs none. Legacy mode keeps its existing behavior. Do not convert synthetic calibration into a launch contract or claim a destination envelope from an emulated build.
+Mount the externally reviewed measurement JSON at
+`MODERATION_CAPACITY_CONTRACT_FILE` in the relay plugin, worker, portal and
+standalone public bridge. `MODERATION_SOURCE_SHA` binds the contract to the
+image build revision, and validation checks the actual native platform.
+`MODERATION_COMMUNITY_ORGS` supplies the approved organization and community
+scope. A missing, invalid or mismatched contract selects the built-in limits
+(`BUILT_IN_CAPACITY_LIMITS` in `packages/moderation/src/publicCapacity.ts`).
+The defaults pause at 40 history events, with a ceiling of 53, an urgent
+reserve of 8 and an unmeasured allowance of 64 streams.
+
+A room holds `R * (3 + C)` streams for `R` held roots and `C` public channels.
+Plan against both the current root count and the count after the next permitted
+rotation. The built-in limit allows 29 channels when one root becomes two.
+If two roots are already held and another can be added, the limit is 18
+channels at three roots. A valid mounted contract replaces the built-in
+limits. Use its actual `maxima.streamCount` to check both root counts before
+mounting it or adding channels.
+
+Admission checks the existing stream rows. Creating a channel or rotating a
+root can pass that check before the new rows exist. At the next complete worker
+observation, a room over the stream maximum pauses. Monitor each room's
+`stream_count` in `moderation.public_capacity_state`. A stream-limit pause
+refuses relay-admitted urgent moderation and channel removal, which requires
+an elective control edition. Independently authorized worker-side relay removal
+and relay-ban overrides use separate paths. Resume requires a contract or build
+with a stream maximum that fits the room. Deploy it before running the operator
+resume. The worker rewrites the stream rows under the community policy lock on
+each refresh, about every five seconds and sooner after a control event.
+Admission waits on that lock.
+
+History can bind before streams. A new elective control edition adds a
+projected history event and one in-flight operation to the admission check, so
+with the default pause threshold of 40, new elective editions stop at 38 stored
+events. At 29 channels that leaves at most nine additional elective events.
+Community metadata, rekeys, role or grant changes and earlier editions use
+some of the same history budget. Stored history never shrinks.
+
+An active room with a different stored hash becomes `unknown` with
+`capacity_contract_changed`. A first observation can assign the running
+image's hash to a room whose hash is empty, even before a resume. On rollback,
+compare the stored hash with the effective hash of the rollback image.
+A matching hash requires no hash-change resume. A different hash requires
+the normal verification and authorized resume procedure below, and the room
+must fit the rollback limits. An image without effective limits cannot
+resume the room. Keep forwarding stopped until a compatible, reviewed image
+and limits are available. A stale observation still closes new public mutation.
 
 Use a dedicated unprivileged database login for each public portal or
 standalone producer. The Compose bootstrap user has administrative rights
@@ -401,7 +446,7 @@ settings match the check. Repeat the check after restart. A pass covers only
 capacity at that instant. Verify the channel links and both directions under
 the separate acceptance procedure before opening traffic.
 
-The worker observes actual complete history, bytes, rekeys and streams under its operator database authority. The validator can only read the durable018 state; it repeats current counts under the admission policy lock before mutation. Ordinary chat and managed elective control warn at the warning bound and stop at the pause bound. Only already-verified staff deletion, banlist control and rekey authority can use the finite measured reserve; no caller emergency flag exists. Relay-side self-deletions whose every target the member authored, and authenticated guestbook leaves, use that same measured capacity gate after policy admission; ordinary chat, edits and joins remain paused. Exhaustion, unavailable policy and unknown configuration fail closed. A capacity refusal (pause, unknown or missing contract, exhausted reserve) reaches clients as `rate-limited: room is at capacity, try again later`; all other refusals retain the opaque `blocked:` message. Independently authorized external churn remains a controller-model release assumption.
+The worker observes actual complete history, bytes, rekeys and streams under its operator database authority. The validator can only read the durable018 state; it repeats current counts under the admission policy lock before mutation. Ordinary chat and managed elective control warn at the warning bound and stop at the pause bound. Only already-verified staff deletion, banlist control and rekey authority can use the finite measured reserve; no caller emergency flag exists. Relay-side self-deletions whose every target the member authored, and authenticated guestbook leaves, use that same measured capacity gate after policy admission; ordinary chat, edits and joins remain paused. Exhaustion, unavailable policy and unknown configuration fail closed. A capacity refusal (pause, unavailable capacity state, exhausted reserve) reaches clients as `rate-limited: room is at capacity, try again later`; all other refusals retain the opaque `blocked:` message. Independently authorized external churn remains a controller-model release assumption.
 
 Member self-deletions and leaves newly remain admissible during a capacity pause.
 This is a control-history growth gate, not a complete traffic shutdown or a
@@ -416,7 +461,7 @@ a guarantee that exactly that many further mutations will be admitted. Native
 capacity review must account for the actual projection/in-flight margin and
 all other measured maxima, not infer an action quota from that field alone.
 
-A pause survives restart, low counts and missing samples. To observe or pause using the existing operator database connection, run `bun packages/moderation/src/capacityOperator.ts observe COMMUNITY_ID` or `bun packages/moderation/src/capacityOperator.ts pause COMMUNITY_ID REASON_CODE`. Explicit resume is `bun packages/moderation/src/capacityOperator.ts resume COMMUNITY_ID ACTOR_ID CONTRACT_HASH` and rechecks the current complete policy, measured contract and counts under the same lock. The read API and validator cannot clear the latch. Apply018 after repeated bootstrap too; its final grants remove broad replayed001 authority.
+A pause survives restart, low counts and missing samples. To observe or pause using the existing operator database connection, run `bun packages/moderation/src/capacityOperator.ts observe COMMUNITY_ID` or `bun packages/moderation/src/capacityOperator.ts pause COMMUNITY_ID REASON_CODE`. Explicit resume is `bun packages/moderation/src/capacityOperator.ts resume COMMUNITY_ID ACTOR_ID CONTRACT_HASH` and rechecks the current complete policy, effective capacity limits and counts under the same lock. The read API and validator cannot clear the latch. Apply018 after repeated bootstrap too; its final grants remove broad replayed001 authority.
 
 Capacity metrics contain only aggregate counts/states and observation age. Full settled inner-admission latency is unknown in the counts-only operator snapshot. gate_elapsed_ms is an optional partial monotonic pressure signal through the admission gate, not full latency. Set MODERATION_CAPACITY_TIMING=1 to emit aggregate settled inner-admission timing to plugin stderr for measurement; stdout remains the existing relay decision protocol. Existing SQL1500ms/plugin2000ms/external3000ms fences and commit/cancellation settlement remain mandatory. Neither missing telemetry nor a synthetic timing value is a measured launch proof.
 
@@ -815,26 +860,28 @@ recorded rekey event. Production counts events, not rotations, and a root
 rotation sends one event per 120 key recipients. A room can therefore complete
 one rotation for at most 120 recipients. A larger first rotation, or any second
 rotation, stops part way, leaves the rekey pending and closes chat until an
-operator intervenes. Nothing deletes `moderation.rekey_events`, so this lasts until
-a calibration that measures more rekey events supplies a new contract. Check the
-room's key recipient count before opening it.
+operator intervenes. Nothing deletes `moderation.rekey_events`. Recovery requires
+a reviewed contract or build with a rekey maximum that accommodates the room,
+completion of the pending rekey, and an authorized resume after verification.
+Check the room's key recipient count before opening it.
 
 Streams are bounded the same way. A room holds a control, a rekey and a guestbook
 stream per held root, plus one chat stream per public channel per held root:
-`3R + C*R` for `R` roots and `C` public channels. The fixture adds one chat stream
-per history event up to the matrix's 32 channels, so the contract's
-`maxima.streamCount` depends on its history maximum: about 34 once that maximum is
-32 or more, and less below it. Read it from the built contract, then check the
-mapped community's public channel count: `C <= maxima.streamCount / R - 3`. With 34
-and one root that is 31 channels; after the one permitted rotation, 14. Above
-`maxima.streamCount` the room pauses and stays paused until a contract or build with a higher stream maximum is deployed and an operator resumes it.
+`R * (3 + C)` for `R` roots and `C` public channels. Read `maxima.streamCount` from
+the built contract. The maximum channel count is
+`floor(maxima.streamCount / R) - 3` for the mapped community's current held
+roots and for the held roots after any planned rotation. For example, if the
+contract records 18 streams, one root allows 15 channels and two roots allow
+six. Above `maxima.streamCount` the room pauses until a contract or build with a
+sufficient stream maximum is deployed and an operator resumes it.
 
 A contract is bound to the image source it was measured on. Keep the deployed
-images unchanged from calibration for as long as the contract is in use; a rebuild from
-a later commit has a different `MODERATION_SOURCE_SHA`, and the contract stops
-loading, which closes public mutation. Rebuilding a contract with any different
-input, including the reviewer, changes its hash, so rooms observe
-`capacity_contract_changed` and need the reviewed operator resume.
+images unchanged from calibration for as long as the contract is in use.
+A different `MODERATION_SOURCE_SHA` invalidates that contract and selects the
+image's built-in limits, where available. If the effective hash differs from
+the stored room hash, the room requires the hash-change checks and authorized
+resume above. Rebuilding a contract with different inputs, including the
+reviewer, also changes its hash.
 
 With an independently reviewed candidate contract, repeat on a **new empty,
 migrated benchmark database** using `CAPACITY_MODE=entrypoint` and
