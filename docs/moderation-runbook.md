@@ -858,12 +858,28 @@ never overwritten.
 The calibration fixture stores one rekey event per room, so a contract allows one
 recorded rekey event. Production counts events, not rotations, and a root
 rotation sends one event per 120 key recipients. A room can therefore complete
-one rotation for at most 120 recipients. A larger first rotation, or any second
-rotation, stops part way, leaves the rekey pending and closes chat until an
-operator intervenes. Nothing deletes `moderation.rekey_events`. Recovery requires
-a reviewed contract or build with a rekey maximum that accommodates the room,
-completion of the pending rekey, and an authorized resume after verification.
-Check the room's key recipient count before opening it.
+one rotation for at most 120 recipients. Nothing deletes `moderation.rekey_events`.
+
+Over-limit rotations fail in two distinct ways depending on whether any event
+for the new epoch was recorded:
+
+- **Wholly refused rotation (such as any second rotation once the one-event
+  allowance is spent):** the first event of the new rotation fails admission
+  before insertion into `moderation.rekey_events`, so no newer-epoch row is
+  written, `rekeyPending` stays clear, and chat does not close. To rotate again,
+  deploy a reviewed contract or build with a higher `maxima.rekeyCount`, verify
+  the policy and counts, run the authorized operator `resume` for the new
+  effective contract hash, and then retry the rotation.
+- **Partially recorded rotation (such as a >120-recipient first rotation whose
+  first chunk lands at `epoch > rootEpoch` and whose next chunk is refused):**
+  leaves `rekeyPending` set and closes chat until resolved. Because
+  `rekeyPending` blocks `observeCurrent` and `resume` (`Fresh policy required`),
+  while deploying a contract or build with a higher `maxima.rekeyCount` changes
+  `contract_hash` and blocks further gated rekey admission until `resume`, normal
+  relay admission and operator `resume` cannot complete the rotation in either
+  order. Check the room's key recipient count before opening or rotating; if a
+  rotation is ever partially recorded, escalate for out-of-band/code-assisted
+  recovery rather than running normal `resume`.
 
 Streams are bounded the same way. A room holds a control, a rekey and a guestbook
 stream per held root, plus one chat stream per public channel per held root:
