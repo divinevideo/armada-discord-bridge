@@ -36,6 +36,8 @@ class CachedLookup<T> {
   private readonly cache = new Map<string, { value?: T; expiresAt: number }>();
   /** Bridges replaying the same member at once share one request. */
   private readonly pending = new Map<string, Promise<T | undefined>>();
+  /** Set when the server hangs: until then nobody waits on it. */
+  private hungUntil = -Infinity;
 
   constructor(
     private readonly baseUrl: string,
@@ -50,6 +52,7 @@ class CachedLookup<T> {
     if (hit && this.now() < hit.expiresAt) return hit.value;
     const pending = this.pending.get(pubkeyHex);
     if (pending) return pending;
+    if (this.now() < this.hungUntil) return hit?.value;
     const request = this.refresh(pubkeyHex, hit?.value).finally(() => this.pending.delete(pubkeyHex));
     this.pending.set(pubkeyHex, request);
     return request;
@@ -69,6 +72,11 @@ class CachedLookup<T> {
       console.warn(`bridge: Divine lookup failed at ${this.baseUrl}`, error);
       value = lastKnown;
       ttl = FAILURE_TTL_MS;
+      // A link mirrors its messages one at a time, so with a hung server every
+      // new author would add the full timeout until the queue overflowed and
+      // messages were lost over a name. An error is quick, and may be about
+      // this one member, so it holds nobody else back.
+      if ((error as Error)?.name === "TimeoutError") this.hungUntil = this.now() + FAILURE_TTL_MS;
     }
     if (this.cache.size >= CACHE_MAX) this.cache.clear();
     this.cache.set(pubkeyHex, { value, expiresAt: this.now() + ttl });
@@ -182,14 +190,15 @@ const claimsHandle = (name: string): boolean =>
     .includes(HANDLE_SKELETON);
 
 /**
- * Everything drawn as a full stop: Unicode's confusables for U+002E that
- * survive NFKC, the ideographic stop, and the middle dots. The Arabic zeros
- * count only outside Arabic text, where they are digits, and the katakana
- * middle dot only outside katakana: inside it, the dot separates the words of
- * a transcribed name (`レオナルド・ダ・ヴィンチ`).
+ * Whatever can be drawn as a full stop: all punctuation of the "other" kind,
+ * which is where every script keeps its points, plus the few letters, digits
+ * and symbols that look like one. Not ASCII punctuation, which nobody mistakes
+ * for a dot. Two kinds count only outside their own script: the Arabic zeros,
+ * which are digits inside it, and the katakana middle dot, which separates the
+ * words of a transcribed name (`レオナルド・ダ・ヴィンチ`).
  */
 const DOTS_RE =
-  /(?:[.\u0701\u0702\uA60E\uA4F8\uABEC\u3002\u00B7\u2027\u16EB\u1427\u2E31\u2022\u2219\u22C5\u2E33\u{10A50}\u{1D16D}\u{1ECAE}]|(?<!\p{scx=Arab})[\u0660\u06F0](?!\p{scx=Arab})|(?<!\p{scx=Kana})\u30FB+(?!\p{scx=Kana}))+/gu;
+  /(?:\.|(?![\x00-\x7f\u30FB\uFF65])\p{Po}|[\u1427\uA4F8\uA78F\uABEC\u2219\u22C5\u2981\u{1D16D}\u{1ECAE}]|(?<!\p{scx=Arab})[\u0660\u06F0](?!\p{scx=Arab})|(?<!\p{scx=Kana})\u30FB+(?!\p{scx=Kana}))+/gu;
 
 /**
  * A self-chosen name that cannot be taken for a handle, or "".
@@ -198,17 +207,23 @@ const DOTS_RE =
  * lookalike letters from a list, and thousands of letters pass for the ones in
  * "divine video". So whatever is left also loses its dots if it is shaped like
  * a hostname: a handle cannot do without them, and few characters draw one.
- * `a.b.cd` is spaced out whatever its letters are, after dropping what is
- * invisible, and any other name is left exactly as it is.
+ * That is three labels or more, whatever their letters, two of them longer
+ * than an initial, so "J.R.R." is left alone. Count the labels that make it a
+ * hostname and never excuse it for one that does not: when the last label
+ * alone decided, adding `.x` was enough to get through.
  */
 function selfChosenName(raw: unknown): string {
   if (typeof raw !== "string" || claimsHandle(raw)) return "";
-  const visible = raw.replace(/[\p{DI}\p{Cf}]|(?! )\s/gu, "").normalize("NFKC");
+  const visible = raw
+    // NFKC turns these two into a space and a mark, and the dot is gone.
+    .replace(/[\u02D9\u00B8]/g, ".")
+    // U+2800 is a braille cell with no dots in it: a symbol, and blank.
+    .replace(/[\p{DI}\p{Cf}\u2800]|(?! )\s/gu, "")
+    .normalize("NFKC");
   let spoofs = false;
   const spaced = visible.split(" ").map((word) => {
     const labels = word.split(DOTS_RE).filter(Boolean);
-    // The last label is at least two long in a hostname, and one in "J.R.R."
-    if (labels.length < 3 || labels[labels.length - 1].length < 2) return word;
+    if (labels.length < 3 || labels.filter((label) => label.length > 1).length < 2) return word;
     spoofs = true;
     return labels.join(" ");
   });

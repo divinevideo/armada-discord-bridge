@@ -76,6 +76,26 @@ describe("DivineDirectory", () => {
     expect(await directory.handle(PK)).toBeUndefined();
   });
 
+  it("stops waiting on a server that hangs, for every member and not just the one who found out", async () => {
+    const { state, directory } = divine(() => found("rabble"));
+    await directory.handle(PK);
+    state.name = () => Promise.reject(new DOMException("timed out", "TimeoutError"));
+    state.now = 60 * 60_000;
+    expect(await directory.handle(PK)).toBe("rabble.divine.video");
+    expect(await directory.handle("1".repeat(64))).toBeUndefined();
+    expect(state.urls).toHaveLength(2);
+    state.now += 60_000;
+    await directory.handle("1".repeat(64));
+    expect(state.urls).toHaveLength(3);
+  });
+
+  it("keeps asking about others when one member's answer is an error", async () => {
+    const { state, directory } = divine(() => new Response("bad row", { status: 500 }));
+    await directory.handle("1".repeat(64));
+    state.name = () => found("rabble");
+    expect(await directory.handle(PK)).toBe("rabble.divine.video");
+  });
+
   it("asks once for a member several bridges want at the same moment", async () => {
     const { state, directory } = divine(() => found("rabble"));
     expect(await Promise.all([directory.handle(PK), directory.handle(PK)])).toEqual(["rabble.divine.video", "rabble.divine.video"]);
@@ -193,8 +213,24 @@ describe("Kind0ProfileResolver", () => {
     }
   });
 
+  it("is not talked out of it by anything added to the name", async () => {
+    const fake = "rabble.\u0257ivine.video";
+    // One-letter labels, a braille blank, a lone combining dot: what it takes
+    // to look like initials, or like nothing at all.
+    for (const extra of [".x", ".\u2800", ".\u0323", ".x.y.z", "\u2800"]) {
+      expect((await resolve(missing, { display_name: fake + extra })).name).toMatch(/^rabble \S+ video/);
+      expect((await resolve(missing, { display_name: "x." + fake + extra })).name).toMatch(/^x rabble \S+ video/);
+    }
+  });
+
+  it("counts any script's point as a dot", async () => {
+    for (const dot of ["\u06d4", "\u2e3c", "\u0f0b", "\u{10101}", "\ua78f", "\u2981", "\u02d9", "\u00b8"]) {
+      expect((await resolve(missing, { display_name: `rabble${dot}\u0257ivine${dot}video` })).name).toMatch(/^rabble \S+ video$/);
+    }
+  });
+
   it("leaves names that only happen to have dots or invisible characters alone", async () => {
-    for (const name of ["J.R.R. Tolkien", "alice.smith", "wait...what", "Dr. A. Jones", "👨\u200d👩\u200d👧 fam", "می\u200cخواهم", "علي ١٠٢٠٣٤", "レオナルド・ダ・ヴィンチ"]) {
+    for (const name of ["J.R.R. Tolkien", "alice.smith", "wait...what", "Dr. A. Jones", "👨\u200d👩\u200d👧 fam", "می\u200cخواهم", "علي ١٠٢٠٣٤", "レオナルド・ダ・ヴィンチ", "ﾚｵﾅﾙﾄﾞ･ﾀﾞ･ｳﾞｨﾝﾁ", "Rock'n'Roll", "Rock´n´Roll", "👩🏽👨🏽👧🏽", "AC/DC/XY", "Anne-Marie-Lou"]) {
       expect((await resolve(missing, { display_name: name })).name).toBe(name);
     }
   });
