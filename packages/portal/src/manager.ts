@@ -41,7 +41,7 @@ import { localIdentity } from "@armada-bridge/bridge/src/concord/signer";
 import { PostgresMappingStore, StaleDeliveryFenceError } from "@armada-bridge/bridge/src/db/store";
 import { assertLockedLease, lockDelivery } from "@armada-bridge/bridge/src/db/deliveryState";
 import { DiscordAdapter, isMissingPermissions, parseBotCommand } from "@armada-bridge/bridge/src/discord/adapter";
-import { Kind0ProfileResolver } from "@armada-bridge/bridge/src/profiles";
+import { DivineNames, Kind0ProfileResolver } from "@armada-bridge/bridge/src/profiles";
 import { PuppetCache } from "@armada-bridge/bridge/src/puppets";
 import { DELETION_RETRY_MS, BridgeRouter } from "@armada-bridge/bridge/src/router";
 import type { ChannelLink, DiscordInboundMessage } from "@armada-bridge/bridge/src/router";
@@ -206,6 +206,8 @@ export class BridgeManager {
   /** One shared store: mapping rows for every router, plus catch-up cursors. */
   private readonly store: PostgresMappingStore;
   private readonly capacity: PublicCapacityGuard;
+  /** One shared lookup: a member has the same handle on every bridge. */
+  private readonly names: DivineNames;
   /** Pending start-retry timers by bridge id; cancelled by stop(). */
   private readonly startRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Pending gateway reconnect timer, if the last login attempt failed. */
@@ -229,6 +231,7 @@ export class BridgeManager {
   ) {
     this.store = new PostgresMappingStore(sql);
     this.capacity = new PublicCapacityGuard(sql);
+    this.names = new DivineNames(env.nameServer);
   }
 
   async assertPublicCapacity(communityId: string): Promise<void> {
@@ -1172,7 +1175,7 @@ export class BridgeManager {
       observeDeletionEffects(this.adapter, observation => {
         void rb.delivery!.run(() => this.alertDiscordPermission(rb,observation.permission)).catch(error => console.warn(`bridge ${rb.id}: permission alert failed`,error));
       }),
-      new Kind0ProfileResolver(rb.pool),
+      new Kind0ProfileResolver(rb.pool, this.names),
       { applicationId: this.adapter.applicationId, webhookIds: this.adapter.ownWebhookIds },
       {
         beforeSideEffect: rb.assertMayForward,

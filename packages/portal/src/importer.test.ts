@@ -65,6 +65,7 @@ const env: PortalEnv = {
   discordBotToken: "",
   blossomServer: "",
   klipyApiKey: "",
+  nameServer: "",
   devLogin: false,
   inviteBaseUrl: "https://armada.example",
   importRelays: [],
