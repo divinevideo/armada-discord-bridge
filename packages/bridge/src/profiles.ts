@@ -184,10 +184,12 @@ const claimsHandle = (name: string): boolean =>
 /**
  * Everything drawn as a full stop: Unicode's confusables for U+002E that
  * survive NFKC, the ideographic stop, and the middle dots. The Arabic zeros
- * count only outside Arabic text, where they are digits.
+ * count only outside Arabic text, where they are digits, and the katakana
+ * middle dot only outside katakana: inside it, the dot separates the words of
+ * a transcribed name (`レオナルド・ダ・ヴィンチ`).
  */
 const DOTS_RE =
-  /(?:[.\u0701\u0702\uA60E\uA4F8\uABEC\u3002\u00B7\u2022\u2219\u22C5\u2E33\u{10A50}\u{1D16D}\u{1ECAE}]|(?<!\p{scx=Arab})[\u0660\u06F0](?!\p{scx=Arab}))+/gu;
+  /(?:[.\u0701\u0702\uA60E\uA4F8\uABEC\u3002\u00B7\u2027\u16EB\u1427\u2E31\u2022\u2219\u22C5\u2E33\u{10A50}\u{1D16D}\u{1ECAE}]|(?<!\p{scx=Arab})[\u0660\u06F0](?!\p{scx=Arab})|(?<!\p{scx=Kana})\u30FB+(?!\p{scx=Kana}))+/gu;
 
 /**
  * A self-chosen name that cannot be taken for a handle, or "".

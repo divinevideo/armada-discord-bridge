@@ -177,6 +177,12 @@ describe("Kind0ProfileResolver", () => {
       "rabble\uFF0E\u0257ivine\uFF0Evideo", // fullwidth stops
       "rabble\uA4F8\u0257ivine\uA4F8video", // Lisu letters drawn as a full stop
       "rabble\u0660\u0257ivine\u0660video", // Arabic-Indic zeros, likewise
+      "rabble\u30FB\u0257ivine\u30FBvideo", // katakana middle dot
+      "rabble\uFF65\u0257ivine\uFF65video", // halfwidth katakana middle dot
+      "rabble\u2027\u0257ivine\u2027video", // hyphenation point
+      "rabble\u16EB\u0257ivine\u16EBvideo", // runic single punctuation
+      "rabble\u1427\u0257ivine\u1427video", // Canadian syllabics final middle dot
+      "rabble\u2E31\u0257ivine\u2E31video", // word separator middle dot
       "rabble.\u0257ivine\u034f.video", // combining grapheme joiner
       "rabble\u200a.\u0257ivine\u200a.video", // hair spaces
     ];
@@ -188,7 +194,7 @@ describe("Kind0ProfileResolver", () => {
   });
 
   it("leaves names that only happen to have dots or invisible characters alone", async () => {
-    for (const name of ["J.R.R. Tolkien", "alice.smith", "wait...what", "Dr. A. Jones", "👨\u200d👩\u200d👧 fam", "می\u200cخواهم", "علي ١٠٢٠٣٤"]) {
+    for (const name of ["J.R.R. Tolkien", "alice.smith", "wait...what", "Dr. A. Jones", "👨\u200d👩\u200d👧 fam", "می\u200cخواهم", "علي ١٠٢٠٣٤", "レオナルド・ダ・ヴィンチ"]) {
       expect((await resolve(missing, { display_name: name })).name).toBe(name);
     }
   });
