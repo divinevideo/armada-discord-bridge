@@ -1,5 +1,6 @@
 import { loadDeploymentMode, type BridgeMode } from "./deploymentMode";
 import type { PublicChannelRules } from "./discord/publicChannelPolicy";
+import { DEFAULT_API_SERVER, DEFAULT_NAME_SERVER } from "./profiles";
 /**
  * Bridge configuration, read once from the environment at startup.
  *
@@ -31,6 +32,10 @@ export interface BridgeConfig {
   blossomServer: string;
   /** KLIPY API key; resolves Klipy GIF-picker sends to their real GIF. Empty transcodes the mp4 instead. */
   klipyApiKey: string;
+  /** Divine name server members' handles are looked up on; empty turns the lookup off. */
+  nameServer: string;
+  /** Divine API members' profiles (avatar, display name) are read from; empty reads only the community relays. */
+  apiServer: string;
 }
 
 function required(name: string): string {
@@ -54,5 +59,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     bridgeEdits: env.BRIDGE_EDITS === "1",
     blossomServer: env.BLOSSOM_SERVER?.trim() ?? "",
     klipyApiKey: env.KLIPY_API_KEY?.trim() ?? "",
+    nameServer: env.DIVINE_NAME_SERVER?.trim() ?? DEFAULT_NAME_SERVER,
+    apiServer: env.DIVINE_API_SERVER?.trim() ?? DEFAULT_API_SERVER,
   };
 }

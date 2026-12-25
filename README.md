@@ -8,8 +8,9 @@ community can talk with its Armada counterpart before anyone migrates.
 Messages from Discord arrive in Armada signed by a puppet key derived
 deterministically per Discord user, so each person keeps one stable identity
 across every channel bridged between the same server and community. Messages
-from Armada arrive in Discord through a webhook wearing the member's kind 0
-name and avatar.
+from Armada arrive in Discord through a webhook wearing the member's
+`username.divine.video` handle, or their kind 0 name if they have none, and
+their kind 0 avatar.
 
 **Bridged messages leave end-to-end encryption.** Anything mirrored into
 Discord is plaintext to Discord. The Armada side gates a link behind an
@@ -125,6 +126,8 @@ Portal:
 | `PORTAL_DEV_LOGIN` | `1` enables the fake-session login, which hands any anonymous caller a session. The portal refuses to boot with it set when `PORTAL_BASE_URL` is `https:` or `NODE_ENV=production`. |
 | `BLOSSOM_SERVER` | Attachment re-hosting targets, comma-separated in preference order (e.g. `https://blossom.ditto.pub,https://blossom.primal.net`); each upload falls through to the next on failure. Empty leaves CDN links. |
 | `KLIPY_API_KEY` | Resolves Klipy GIF-picker sends to their real GIF via the Items API. Without it they are transcoded from the embed's mp4 (needs ffmpeg). |
+| `DIVINE_NAME_SERVER` | Where a member's `username.divine.video` handle is looked up by pubkey. Default `https://names.divine.video`; set it empty to use kind 0 names only. `docker-compose.public.yml` reads this and the next as `PUBLIC_…`. |
+| `DIVINE_API_SERVER` | Where a member's avatar and display name are read when the community relays lack their profile, or hold an older one. Default `https://api.divine.video`; set it empty to read only the community relays. |
 | `INVITE_BASE_URL` | Cosmetic base for minted invite URLs. |
 | `IMPORT_DEFAULT_RELAYS` | Comma-separated relays for imported communities. |
 | `PORTAL_ALLOWED_ORIGINS` | Comma-separated origins allowed to drive the API cross-origin with a bearer token. Empty means same-origin only. |

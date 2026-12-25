@@ -42,7 +42,7 @@ import { loadConfig } from "./config";
 import { migrate } from "./db/migrate";
 import { PostgresMappingStore, provisionStandalone, standaloneDeliveryOwner } from "./db/store";
 import { DiscordAdapter } from "./discord/adapter";
-import { Kind0ProfileResolver } from "./profiles";
+import { DivineDirectory, Kind0ProfileResolver } from "./profiles";
 import { PuppetCache } from "./puppets";
 import { DELETION_RETRY_MS, BridgeRouter } from "./router";
 import type { ChannelLink } from "./router";
@@ -203,7 +203,7 @@ shutdownState.signal.throwIfAborted();
 
 
 const puppets = new PuppetCache(config.masterSecretHex);
-const profiles = new Kind0ProfileResolver(pool);
+const profiles = new Kind0ProfileResolver(pool, new DivineDirectory(config));
 
 const lane = new LinkDelivery({
   deletionFloor: openedDelivery.snapshot.deletionFloor,

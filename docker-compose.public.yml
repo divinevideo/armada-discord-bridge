@@ -44,6 +44,9 @@ services:
       PORTAL_ALLOWED_ORIGINS: ${PUBLIC_PORTAL_ALLOWED_ORIGINS:-}
       IMPORT_DEFAULT_RELAYS: ${PUBLIC_IMPORT_DEFAULT_RELAYS:-}
       BLOSSOM_SERVER: ${PUBLIC_BLOSSOM_SERVER:-}
+      # `-` and not `:-`: set empty, these turn the lookup off.
+      DIVINE_NAME_SERVER: ${PUBLIC_DIVINE_NAME_SERVER-https://names.divine.video}
+      DIVINE_API_SERVER: ${PUBLIC_DIVINE_API_SERVER-https://api.divine.video}
     volumes:
       - type: bind
         source: ${PUBLIC_CAPACITY_CONTRACT_FILE:?Set the path to the reviewed capacity contract outside the checkout}

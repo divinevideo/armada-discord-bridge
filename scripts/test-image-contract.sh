@@ -44,4 +44,22 @@ assert mount['source'] == env['PUBLIC_CAPACITY_CONTRACT_FILE']
 assert mount['target'] == settings['MODERATION_CAPACITY_CONTRACT_FILE'] and mount['read_only']
 assert mount['type'] == 'bind' and not mount.get('bind', {}).get('create_host_path', False)
 print('PASS public Compose producer identity, schema verification, scope and capacity contract')
+
+# An operator opts out of the Divine lookups by setting them empty. A variable
+# Compose does not forward, or forwards with `:-`, opts them back in.
+env['PORTAL_SEAL_KEY'] = 'synthetic-seal'
+def environments(file, extra):
+    cmd = ['docker', 'compose', '--env-file', '/dev/null', '-p', 'synthetic', '--profile', '*',
+           '-f', file, 'config', '--format', 'json']
+    services = json.loads(subprocess.check_output(cmd, env={**env, **extra}))['services']
+    return {name: service.get('environment') or {} for name, service in services.items()}
+servers = {'DIVINE_NAME_SERVER': 'https://names.divine.video', 'DIVINE_API_SERVER': 'https://api.divine.video'}
+for file, prefix, names in (('docker-compose.yml', '', ('bridge', 'portal')),
+                            ('docker-compose.public.yml', 'PUBLIC_', ('public-portal',))):
+    unset, empty = environments(file, {}), environments(file, {prefix + key: '' for key in servers})
+    for name in names:
+        for key, default in servers.items():
+            assert unset[name][key] == default, (file, name, key)
+            assert empty[name][key] == '', (file, name, key)
+print('PASS Compose forwards the Divine lookup opt-out')
 PY
