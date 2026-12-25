@@ -127,6 +127,7 @@ Portal:
 | `BLOSSOM_SERVER` | Attachment re-hosting targets, comma-separated in preference order (e.g. `https://blossom.ditto.pub,https://blossom.primal.net`); each upload falls through to the next on failure. Empty leaves CDN links. |
 | `KLIPY_API_KEY` | Resolves Klipy GIF-picker sends to their real GIF via the Items API. Without it they are transcoded from the embed's mp4 (needs ffmpeg). |
 | `DIVINE_NAME_SERVER` | Where a member's `username.divine.video` handle is looked up by pubkey. Default `https://names.divine.video`; set it empty to use kind 0 names only. |
+| `DIVINE_API_SERVER` | Where a member's avatar and display name are read when the community relays lack their profile, or hold an older one. Default `https://api.divine.video`; set it empty to read only the community relays. |
 | `INVITE_BASE_URL` | Cosmetic base for minted invite URLs. |
 | `IMPORT_DEFAULT_RELAYS` | Comma-separated relays for imported communities. |
 | `PORTAL_ALLOWED_ORIGINS` | Comma-separated origins allowed to drive the API cross-origin with a bearer token. Empty means same-origin only. |

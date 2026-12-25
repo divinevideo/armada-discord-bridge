@@ -3,7 +3,7 @@
 import { type PublicChannelRules } from "@armada-bridge/bridge/src/discord/publicChannelPolicy";
 
 import { loadDeploymentMode, type BridgeMode } from "@armada-bridge/bridge/src/deploymentMode";
-import { DEFAULT_NAME_SERVER } from "@armada-bridge/bridge/src/profiles";
+import { DEFAULT_API_SERVER, DEFAULT_NAME_SERVER } from "@armada-bridge/bridge/src/profiles";
 
 export interface PortalEnv {
   mode?: BridgeMode;
@@ -31,6 +31,8 @@ export interface PortalEnv {
   klipyApiKey: string;
   /** Divine name server members' handles are looked up on; empty turns the lookup off. */
   nameServer: string;
+  /** Divine API members' profiles (avatar, display name) are read from; empty reads only the community relays. */
+  apiServer: string;
   /** When "1", /api/auth/dev issues a fake session for UI development. */
   devLogin: boolean;
   /** Cosmetic base for minted invite URLs (any deeplink domain parses). */
@@ -102,6 +104,7 @@ export function loadPortalEnv(): PortalEnv {
     blossomServer: process.env.BLOSSOM_SERVER?.trim() ?? "",
     klipyApiKey: process.env.KLIPY_API_KEY?.trim() ?? "",
     nameServer: process.env.DIVINE_NAME_SERVER?.trim() ?? DEFAULT_NAME_SERVER,
+    apiServer: process.env.DIVINE_API_SERVER?.trim() ?? DEFAULT_API_SERVER,
     devLogin,
     inviteBaseUrl: process.env.INVITE_BASE_URL?.trim() || "https://armada.buzz",
     importRelays: (process.env.IMPORT_DEFAULT_RELAYS ?? "")

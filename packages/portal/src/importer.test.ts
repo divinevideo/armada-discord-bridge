@@ -66,6 +66,7 @@ const env: PortalEnv = {
   blossomServer: "",
   klipyApiKey: "",
   nameServer: "",
+  apiServer: "",
   devLogin: false,
   inviteBaseUrl: "https://armada.example",
   importRelays: [],

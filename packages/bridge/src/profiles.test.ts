@@ -1,91 +1,114 @@
 import { describe, expect, it } from "bun:test";
 
 import type { RelayLike } from "./concord/pool";
-import { DivineNames, Kind0ProfileResolver } from "./profiles";
+import { DivineDirectory, Kind0ProfileResolver } from "./profiles";
 
 const PK = "d95aa8fc0eff8e488952495b8064991d27fb96ed8652f12cdedc5a4e8b5ae540";
 const PICTURE = "https://media.example/me.jpg";
-const SERVER = "https://names.example";
+const OTHER_PICTURE = "https://media.example/other.jpg";
+const SERVERS = { nameServer: "https://names.example", apiServer: "https://api.example" };
+
+type Answer = () => Response | Promise<Response>;
 
 const found = (canonical: string, pubkey = PK) => Response.json({ ok: true, found: true, canonical, pubkey });
 const missing = () => Response.json({ ok: true, found: false });
+const user = (profile: Record<string, unknown> | null, over: Record<string, unknown> = {}) =>
+  Response.json({ pubkey: PK, has_vanish_request: false, profile, ...over });
+const noProfile = () => user(null);
+const at = (seconds: number) => new Date(seconds * 1000).toISOString();
 
-/** A name server whose answer, and the clock it is cached against, can change. */
-function names(answer: () => Response | Promise<Response>) {
-  const state = { answer, now: 0, urls: [] as string[] };
-  const lookup = new DivineNames(
-    SERVER,
+/** Divine's servers, whose answers, and the clock they are cached against, can change. */
+function divine(name: Answer, api: Answer = noProfile, servers = SERVERS) {
+  const state = { name, api, now: 0, urls: [] as string[] };
+  const directory = new DivineDirectory(
+    servers,
     async (url) => {
       state.urls.push(url);
-      return state.answer();
+      return url.startsWith(SERVERS.nameServer) ? state.name() : state.api();
     },
     () => state.now,
   );
-  return { state, lookup };
+  return { state, directory };
 }
 
 /** Community relays that hold this kind 0 content for PK, or nothing at all. */
-const relays = (content?: Record<string, unknown>) =>
+const relays = (content?: Record<string, unknown>, created_at = 1000) =>
   ({
-    query: async () => (content ? [{ kind: 0, pubkey: PK, created_at: 1, content: JSON.stringify(content) }] : []),
+    query: async () => (content ? [{ kind: 0, pubkey: PK, created_at, content: JSON.stringify(content) }] : []),
   }) as unknown as RelayLike;
 
-describe("DivineNames", () => {
-  it("asks by pubkey and renders the host-style handle", async () => {
-    const { state, lookup } = names(() => found("rabble"));
-    expect(await lookup.handle(PK)).toBe("rabble.divine.video");
-    expect(state.urls).toEqual([`${SERVER}/api/username/by-pubkey/${PK}`]);
+describe("DivineDirectory", () => {
+  it("asks by pubkey and renders the hostname handle", async () => {
+    const { state, directory } = divine(() => found("rabble"));
+    expect(await directory.handle(PK)).toBe("rabble.divine.video");
+    expect(state.urls).toEqual([`${SERVERS.nameServer}/api/username/by-pubkey/${PK}`]);
   });
 
   it("refuses an answer about somebody else, or one that is not a hostname label", async () => {
     for (const bad of [found("rabble", "1".repeat(64)), found("evil.example/"), found("a b"), found(""), Response.json(null)]) {
-      expect(await names(() => bad).lookup.handle(PK)).toBeUndefined();
+      expect(await divine(() => bad).directory.handle(PK)).toBeUndefined();
     }
   });
 
   it("caches a hit and a miss, but asks again soon after a failure", async () => {
     for (const answer of [() => found("rabble"), missing]) {
-      const { state, lookup } = names(answer);
-      await lookup.handle(PK);
+      const { state, directory } = divine(answer);
+      await directory.handle(PK);
       state.now = 5 * 60_000;
-      await lookup.handle(PK);
+      await directory.handle(PK);
       expect(state.urls).toHaveLength(1);
     }
-    const { state, lookup } = names(() => new Response("down", { status: 500 }));
-    expect(await lookup.handle(PK)).toBeUndefined();
-    state.answer = () => found("rabble");
+    const { state, directory } = divine(() => new Response("down", { status: 500 }));
+    expect(await directory.handle(PK)).toBeUndefined();
+    state.name = () => found("rabble");
     state.now = 60_000;
-    expect(await lookup.handle(PK)).toBe("rabble.divine.video");
+    expect(await directory.handle(PK)).toBe("rabble.divine.video");
   });
 
   it("keeps the last known handle through an outage, and drops it once the name is released", async () => {
-    const { state, lookup } = names(() => found("rabble"));
-    await lookup.handle(PK);
-    state.answer = () => Promise.reject(new Error("unreachable"));
+    const { state, directory } = divine(() => found("rabble"));
+    await directory.handle(PK);
+    state.name = () => Promise.reject(new Error("unreachable"));
     state.now = 60 * 60_000;
-    expect(await lookup.handle(PK)).toBe("rabble.divine.video");
-    state.answer = missing;
+    expect(await directory.handle(PK)).toBe("rabble.divine.video");
+    state.name = missing;
     state.now += 60_000;
-    expect(await lookup.handle(PK)).toBeUndefined();
+    expect(await directory.handle(PK)).toBeUndefined();
   });
 
-  it("is off without a server", async () => {
-    let asked = false;
-    const lookup = new DivineNames("", async () => {
-      asked = true;
-      return missing();
-    });
-    expect(await lookup.handle(PK)).toBeUndefined();
-    expect(asked).toBe(false);
+  it("reads a profile by pubkey, and refuses one that belongs to somebody else or asked to vanish", async () => {
+    const profile = { display_name: "rabble", picture: PICTURE, profile_updated: at(5) };
+    const { state, directory } = divine(missing, () => user(profile));
+    expect(await directory.profile(PK)).toEqual({ name: "rabble", avatarUrl: PICTURE, updatedAt: 5 });
+    expect(state.urls).toEqual([`${SERVERS.apiServer}/api/users/${PK}`]);
+    for (const over of [{ pubkey: "1".repeat(64) }, { has_vanish_request: true }]) {
+      expect(await divine(missing, () => user(profile, over)).directory.profile(PK)).toBeUndefined();
+    }
+  });
+
+  it("asks nobody when both servers are off", async () => {
+    const { state, directory } = divine(() => found("rabble"), noProfile, { nameServer: "", apiServer: "" });
+    expect(await directory.handle(PK)).toBeUndefined();
+    expect(await directory.profile(PK)).toBeUndefined();
+    expect(state.urls).toEqual([]);
   });
 });
 
 describe("Kind0ProfileResolver", () => {
-  const resolve = (answer: () => Response, content?: Record<string, unknown>) =>
-    new Kind0ProfileResolver(relays(content), names(answer).lookup).resolve(PK);
+  const resolve = (name: Answer, content?: Record<string, unknown>, api?: Answer) =>
+    new Kind0ProfileResolver(relays(content), divine(name, api).directory).resolve(PK);
 
-  it("names a Divine member whose profile the community relays do not hold", async () => {
-    expect(await resolve(() => found("rabble"))).toEqual({ name: "rabble.divine.video", avatarUrl: undefined });
+  it("gives a Divine member their handle and avatar when the community relays hold neither", async () => {
+    const api = () => user({ display_name: "rabble", picture: PICTURE, profile_updated: at(5) });
+    expect(await resolve(() => found("rabble"), undefined, api)).toEqual({ name: "rabble.divine.video", avatarUrl: PICTURE });
+    expect(await resolve(missing, undefined, api)).toEqual({ name: "rabble", avatarUrl: PICTURE });
+  });
+
+  it("uses whichever copy of the profile is newer", async () => {
+    const api = (seconds: number) => () => user({ display_name: "Main", picture: OTHER_PICTURE, profile_updated: at(seconds) });
+    const community = { display_name: "Community", picture: PICTURE };
+    expect(await resolve(missing, community, api(2000))).toEqual({ name: "Main", avatarUrl: OTHER_PICTURE });
+    expect(await resolve(missing, community, api(500))).toEqual({ name: "Community", avatarUrl: PICTURE });
   });
 
   it("prefers the Divine handle over the display name and keeps the avatar", async () => {
@@ -95,15 +118,23 @@ describe("Kind0ProfileResolver", () => {
     });
   });
 
-  it("falls back to the kind 0 name, then the key", async () => {
-    expect((await resolve(missing, { display_name: "Alice" })).name).toBe("Alice");
-    expect((await resolve(missing)).name).toBe("nostr:d95aa8fc");
+  it("falls back to the kind 0 name, then the key, when Divine is unreachable", async () => {
+    const down = () => Promise.reject(new Error("unreachable"));
+    expect((await resolve(down, { display_name: "Alice" }, down)).name).toBe("Alice");
+    expect((await resolve(down, undefined, down)).name).toBe("nostr:d95aa8fc");
+  });
+
+  it("drops a picture Discord would refuse the whole message over", async () => {
+    for (const picture of ["0x9b59b6", "", "data:image/png;base64,AAAA", "javascript:alert(1)", `https://x.example/${"a".repeat(2048)}`, 7]) {
+      expect(await resolve(missing, { name: "Alice", picture })).toEqual({ name: "Alice", avatarUrl: undefined });
+    }
   });
 
   it("does not let a self-chosen name pass for a verified handle", async () => {
     for (const fake of ["rabble.divine.video", "@rabble.divine.video", "rabble.DIVINE.video", "@rabble.divine\u200b.video", "@rabble．divine．video"]) {
       expect((await resolve(missing, { display_name: fake })).name).toBe("nostr:d95aa8fc");
       expect((await resolve(missing, { display_name: fake, name: "Mallory" })).name).toBe("Mallory");
+      expect((await resolve(missing, undefined, () => user({ display_name: fake }))).name).toBe("nostr:d95aa8fc");
     }
   });
 });
