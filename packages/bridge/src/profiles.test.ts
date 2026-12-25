@@ -131,10 +131,23 @@ describe("Kind0ProfileResolver", () => {
   });
 
   it("does not let a self-chosen name pass for a verified handle", async () => {
-    for (const fake of ["rabble.divine.video", "@rabble.divine.video", "rabble.DIVINE.video", "@rabble.divine\u200b.video", "@rabble．divine．video"]) {
+    const lookalikes = [
+      "rabble\u3002divine\u3002video", // ideographic full stop
+      "rabble.divine\u00b7video", // middle dot
+      "rabble.d\u00edvine.video", // precomposed accent
+      "rabble.divine\u0307.video", // combining dot above
+      "rabble.d\u0456vine.video", // Cyrillic i
+      "rabble.d\u0131vine.video", // dotless i
+      "rabble.divine.vide\u043e", // Cyrillic o
+      "rabble.d1vine.vide0",
+    ];
+    for (const fake of ["rabble.divine.video", "@rabble.divine.video", "rabble.DIVINE.video", "@rabble.divine\u200b.video", "@rabble．divine．video", ...lookalikes]) {
       expect((await resolve(missing, { display_name: fake })).name).toBe("nostr:d95aa8fc");
       expect((await resolve(missing, { display_name: fake, name: "Mallory" })).name).toBe("Mallory");
       expect((await resolve(missing, undefined, () => user({ display_name: fake }))).name).toBe("nostr:d95aa8fc");
+    }
+    for (const name of ["Divine", "Video Vince", "Zoë", "Алиса"]) {
+      expect((await resolve(missing, { display_name: name })).name).toBe(name);
     }
   });
 });

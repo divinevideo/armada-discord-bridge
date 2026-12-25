@@ -133,16 +133,39 @@ function parseUser(raw: unknown, pubkeyHex: string): Profile | undefined {
   return toProfile(body.profile, Date.parse(String(body.profile.profile_updated)) / 1000 || 0);
 }
 
+const HANDLE_SKELETON = HANDLE_DOMAIN.replace(/[^a-z]/g, "");
+/** Characters drawn like a letter of `divine video`, from scripts and digits NFKD leaves alone. */
+const LOOKALIKES: Record<string, string> = {
+  "0": "o", "1": "i", l: "i", "|": "i",
+  "\u0131": "i", "\u0269": "i", "\u03b9": "i", "\u0456": "i", "\u04cf": "i",
+  "\u0501": "d",
+  "\u03bd": "v", "\u0475": "v",
+  "\u0578": "n", "\u03b7": "n", "\u043f": "n",
+  "\u0435": "e", "\u0454": "e", "\u04bd": "e",
+  "\u03bf": "o", "\u043e": "o", "\u0585": "o",
+};
+
 /**
  * Whether a self-chosen name reads as a Divine handle.
  *
  * Discord shows a persona's name and nothing about where it came from, so a
  * `display_name` of `rabble.divine.video` would be indistinguishable from the
- * handle the name server vouches for. Compared after NFKC and without format
- * characters, or a fullwidth dot or a zero-width space gets it through.
+ * handle the name server vouches for.
+ *
+ * Compared as a skeleton of bare Latin letters, because the eye reads past
+ * everything else. Matching the literal domain after NFKC let through an
+ * ideographic full stop (`rabble。divine。video`), a middle dot, a combining
+ * accent (`dívine`), and a Cyrillic `і` or dotless `ı` standing in for `i`:
+ * none of those fold to ASCII under NFKC. So accents are stripped, the
+ * lookalikes of the letters in `divine video` are mapped onto them, and every
+ * separator is dropped. A name that merely mentions Divine Video is lost with
+ * them, which costs a display name and not a message.
  */
 const claimsHandle = (name: string): boolean =>
-  name.normalize("NFKC").replace(/[\p{Cf}\s]/gu, "").toLowerCase().includes(HANDLE_DOMAIN);
+  Array.from(name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase(), (c) => LOOKALIKES[c] ?? c)
+    .join("")
+    .replace(/[^a-z]/g, "")
+    .includes(HANDLE_SKELETON);
 
 /**
  * A `picture` Discord will take, or undefined. It is free text, and Discord
