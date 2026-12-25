@@ -32,6 +32,9 @@ services:
       DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
       DISCORD_CHANNEL_ID: ${DISCORD_CHANNEL_ID:-}
       CONCORD_CHANNEL_ID: ${CONCORD_CHANNEL_ID:-}
+      # `-` and not `:-`: set empty, these turn the lookup off.
+      DIVINE_NAME_SERVER: ${DIVINE_NAME_SERVER-https://names.divine.video}
+      DIVINE_API_SERVER: ${DIVINE_API_SERVER-https://api.divine.video}
     restart: unless-stopped
 
   portal:
@@ -69,6 +72,9 @@ services:
       BLOSSOM_SERVER: ${BLOSSOM_SERVER:-}
       INVITE_BASE_URL: ${INVITE_BASE_URL:-}
       IMPORT_DEFAULT_RELAYS: ${IMPORT_DEFAULT_RELAYS:-}
+      # `-` and not `:-`: set empty, these turn the lookup off.
+      DIVINE_NAME_SERVER: ${DIVINE_NAME_SERVER-https://names.divine.video}
+      DIVINE_API_SERVER: ${DIVINE_API_SERVER-https://api.divine.video}
     restart: unless-stopped
 
 volumes:

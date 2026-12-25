@@ -76,14 +76,18 @@ describe("DivineDirectory", () => {
     expect(await directory.handle(PK)).toBeUndefined();
   });
 
-  it("reads a profile by pubkey, and refuses one that belongs to somebody else or asked to vanish", async () => {
+  it("asks once for a member several bridges want at the same moment", async () => {
+    const { state, directory } = divine(() => found("rabble"));
+    expect(await Promise.all([directory.handle(PK), directory.handle(PK)])).toEqual(["rabble.divine.video", "rabble.divine.video"]);
+    expect(state.urls).toHaveLength(1);
+  });
+
+  it("reads a profile by pubkey, and refuses one that belongs to somebody else", async () => {
     const profile = { display_name: "rabble", picture: PICTURE, profile_updated: at(5) };
     const { state, directory } = divine(missing, () => user(profile));
     expect(await directory.profile(PK)).toEqual({ name: "rabble", avatarUrl: PICTURE, updatedAt: 5 });
     expect(state.urls).toEqual([`${SERVERS.apiServer}/api/users/${PK}`]);
-    for (const over of [{ pubkey: "1".repeat(64) }, { has_vanish_request: true }]) {
-      expect(await divine(missing, () => user(profile, over)).directory.profile(PK)).toBeUndefined();
-    }
+    expect(await divine(missing, () => user(profile, { pubkey: "1".repeat(64) })).directory.profile(PK)).toBeUndefined();
   });
 
   it("asks nobody when both servers are off", async () => {
@@ -124,10 +128,23 @@ describe("Kind0ProfileResolver", () => {
     expect((await resolve(down, undefined, down)).name).toBe("nostr:d95aa8fc");
   });
 
+  it("sends the normalized form of a sloppy picture URL", async () => {
+    expect((await resolve(missing, { picture: " https:media.example/a b.jpg" })).avatarUrl).toBe("https://media.example/a%20b.jpg");
+  });
+
   it("drops a picture Discord would refuse the whole message over", async () => {
     for (const picture of ["0x9b59b6", "", "data:image/png;base64,AAAA", "javascript:alert(1)", `https://x.example/${"a".repeat(2048)}`, 7]) {
       expect(await resolve(missing, { name: "Alice", picture })).toEqual({ name: "Alice", avatarUrl: undefined });
     }
+  });
+
+  it("does not revive an erased profile from a community copy, but shows one published since", async () => {
+    const community = { display_name: "Old", picture: PICTURE };
+    const erased = () => user(null, { has_vanish_request: true });
+    expect(await resolve(missing, community, erased)).toEqual({ name: "nostr:d95aa8fc", avatarUrl: undefined });
+    // The flag is history and stays set for good; a live profile outranks it.
+    const returned = () => user({ display_name: "New", picture: OTHER_PICTURE, profile_updated: at(2000) }, { has_vanish_request: true });
+    expect(await resolve(missing, community, returned)).toEqual({ name: "New", avatarUrl: OTHER_PICTURE });
   });
 
   it("does not let a self-chosen name pass for a verified handle", async () => {
@@ -147,6 +164,31 @@ describe("Kind0ProfileResolver", () => {
       expect((await resolve(missing, undefined, () => user({ display_name: fake }))).name).toBe("nostr:d95aa8fc");
     }
     for (const name of ["Divine", "Video Vince", "Zoë", "Алиса"]) {
+      expect((await resolve(missing, { display_name: name })).name).toBe(name);
+    }
+  });
+
+  it("takes the dots out of a handle-shaped name spelled with letters no list has", async () => {
+    const fakes = [
+      "rabble.di\u1d20ine.video", // small capital v
+      "rabble.div\u13a5ne.video", // Cherokee i
+      "rabble.\u0257ivine.video", // hooked d
+      "@rabble.\u0257ivine.video.",
+      "rabble\uFF0E\u0257ivine\uFF0Evideo", // fullwidth stops
+      "rabble\uA4F8\u0257ivine\uA4F8video", // Lisu letters drawn as a full stop
+      "rabble\u0660\u0257ivine\u0660video", // Arabic-Indic zeros, likewise
+      "rabble.\u0257ivine\u034f.video", // combining grapheme joiner
+      "rabble\u200a.\u0257ivine\u200a.video", // hair spaces
+    ];
+    for (const fake of fakes) {
+      for (const persona of [await resolve(missing, { display_name: fake }), await resolve(missing, undefined, () => user({ display_name: fake }))]) {
+        expect(persona.name).toMatch(/^@?rabble \S+ video$/);
+      }
+    }
+  });
+
+  it("leaves names that only happen to have dots or invisible characters alone", async () => {
+    for (const name of ["J.R.R. Tolkien", "alice.smith", "wait...what", "Dr. A. Jones", "👨\u200d👩\u200d👧 fam", "می\u200cخواهم", "علي ١٠٢٠٣٤"]) {
       expect((await resolve(missing, { display_name: name })).name).toBe(name);
     }
   });

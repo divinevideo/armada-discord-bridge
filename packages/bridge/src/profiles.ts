@@ -34,6 +34,8 @@ type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
 /** One pubkey-keyed GET, cached. `parse` returns undefined for "has none" and throws for a bad answer. */
 class CachedLookup<T> {
   private readonly cache = new Map<string, { value?: T; expiresAt: number }>();
+  /** Bridges replaying the same member at once share one request. */
+  private readonly pending = new Map<string, Promise<T | undefined>>();
 
   constructor(
     private readonly baseUrl: string,
@@ -46,7 +48,14 @@ class CachedLookup<T> {
   async get(pubkeyHex: string): Promise<T | undefined> {
     const hit = this.cache.get(pubkeyHex);
     if (hit && this.now() < hit.expiresAt) return hit.value;
+    const pending = this.pending.get(pubkeyHex);
+    if (pending) return pending;
+    const request = this.refresh(pubkeyHex, hit?.value).finally(() => this.pending.delete(pubkeyHex));
+    this.pending.set(pubkeyHex, request);
+    return request;
+  }
 
+  private async refresh(pubkeyHex: string, lastKnown: T | undefined): Promise<T | undefined> {
     let value: T | undefined;
     let ttl = TTL_MS;
     try {
@@ -58,7 +67,7 @@ class CachedLookup<T> {
       // last knew, and ask again soon rather than pinning a key handle on
       // somebody for the whole TTL.
       console.warn(`bridge: Divine lookup failed at ${this.baseUrl}`, error);
-      value = hit?.value;
+      value = lastKnown;
       ttl = FAILURE_TTL_MS;
     }
     if (this.cache.size >= CACHE_MAX) this.cache.clear();
@@ -128,8 +137,13 @@ function parseHandle(raw: unknown, pubkeyHex: string): string | undefined {
 function parseUser(raw: unknown, pubkeyHex: string): Profile | undefined {
   const body = raw as { pubkey?: unknown; has_vanish_request?: unknown; profile?: Record<string, unknown> | null };
   if (body.pubkey !== pubkeyHex) throw new Error("malformed profile answer");
-  // Somebody who asked to be forgotten does not get their face posted.
-  if (!body.profile || body.has_vanish_request === true) return undefined;
+  if (!body.profile) {
+    // Erased, as opposed to never published: outrank any copy a community
+    // relay still holds. The flag means that only alongside a missing profile.
+    // It is history and stays set for good, so a member who came back and
+    // published a new profile carries it too.
+    return body.has_vanish_request === true ? { updatedAt: Infinity } : undefined;
+  }
   return toProfile(body.profile, Date.parse(String(body.profile.profile_updated)) / 1000 || 0);
 }
 
@@ -168,19 +182,52 @@ const claimsHandle = (name: string): boolean =>
     .includes(HANDLE_SKELETON);
 
 /**
+ * Everything drawn as a full stop: Unicode's confusables for U+002E that
+ * survive NFKC, the ideographic stop, and the middle dots. The Arabic zeros
+ * count only outside Arabic text, where they are digits.
+ */
+const DOTS_RE =
+  /(?:[.\u0701\u0702\uA60E\uA4F8\uABEC\u3002\u00B7\u2022\u2219\u22C5\u2E33\u{10A50}\u{1D16D}\u{1ECAE}]|(?<!\p{scx=Arab})[\u0660\u06F0](?!\p{scx=Arab}))+/gu;
+
+/**
+ * A self-chosen name that cannot be taken for a handle, or "".
+ *
+ * {@link claimsHandle} refuses the names it can read as one, but it knows
+ * lookalike letters from a list, and thousands of letters pass for the ones in
+ * "divine video". So whatever is left also loses its dots if it is shaped like
+ * a hostname: a handle cannot do without them, and few characters draw one.
+ * `a.b.cd` is spaced out whatever its letters are, after dropping what is
+ * invisible, and any other name is left exactly as it is.
+ */
+function selfChosenName(raw: unknown): string {
+  if (typeof raw !== "string" || claimsHandle(raw)) return "";
+  const visible = raw.replace(/[\p{DI}\p{Cf}]|(?! )\s/gu, "").normalize("NFKC");
+  let spoofs = false;
+  const spaced = visible.split(" ").map((word) => {
+    const labels = word.split(DOTS_RE).filter(Boolean);
+    // The last label is at least two long in a hostname, and one in "J.R.R."
+    if (labels.length < 3 || labels[labels.length - 1].length < 2) return word;
+    spoofs = true;
+    return labels.join(" ");
+  });
+  return (spoofs ? spaced.join(" ") : raw).trim();
+}
+
+/**
  * A `picture` Discord will take, or undefined. It is free text, and Discord
  * answers a malformed avatar_url by refusing the whole message, so a typo in
  * somebody's profile would silence them.
  */
 function avatarUrl(raw: unknown): string | undefined {
-  if (typeof raw !== "string" || raw.length > AVATAR_URL_MAX || !URL.canParse(raw)) return undefined;
-  return /^https?:$/.test(new URL(raw).protocol) ? raw : undefined;
+  if (typeof raw !== "string" || !URL.canParse(raw)) return undefined;
+  const url = new URL(raw);
+  // The parsed form, not the raw one: the parser forgives spaces and missing
+  // slashes that Discord may not.
+  return /^https?:$/.test(url.protocol) && url.href.length <= AVATAR_URL_MAX ? url.href : undefined;
 }
 
 const toProfile = (meta: Record<string, unknown>, updatedAt: number): Profile => ({
-  name: [meta.display_name, meta.name]
-    .map((name) => (typeof name === "string" ? name.trim() : ""))
-    .find((name) => name && !claimsHandle(name)),
+  name: selfChosenName(meta.display_name) || selfChosenName(meta.name) || undefined,
   avatarUrl: avatarUrl(meta.picture),
   updatedAt,
 });
