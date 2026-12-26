@@ -1,0 +1,111 @@
+import { expect, test } from "bun:test";
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type NostrEvent } from "nostr-tools/pure";
+import { createRoomEvents, localRelayQuery, MAX_ROOM_EVENTS, ROOM_EVENTS_PATH, ROOM_EVENTS_TTL_SECONDS } from "./roomEvents";
+
+const author = "a".repeat(64);
+const event = (n: number, content = "sealed"): NostrEvent => ({ id: n.toString(16).padStart(64, "0"), pubkey: author, kind: 1059, created_at: 1000 + n, tags: [], content, sig: "0".repeat(128) }) as NostrEvent;
+const found = (...events: NostrEvent[]) => ({ events, truncated: false });
+const get = (query: string, init?: RequestInit) => new Request(`https://chat.example${ROOM_EVENTS_PATH}${query}`, init);
+const good = `?author=${author}&kind=1059&limit=2`;
+
+test("returns the newest events first and says when more were left out", async () => {
+  const asked: unknown[] = [];
+  const rooms = createRoomEvents(async (filter) => { asked.push(filter); return found(event(1), event(3), event(2)); }, () => 1_700_000_000_999);
+  const response = await rooms(get(good));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ generatedAt: 1_700_000_000, complete: false, events: [event(3), event(2)] });
+  expect(asked).toEqual([{ kinds: [1059], authors: [author], limit: 3 }]);
+});
+
+test("claims completeness only when nothing was left out", async () => {
+  const rooms = createRoomEvents(async () => found(event(1), event(2)));
+  expect(await (await rooms(get(good))).json()).toMatchObject({ complete: true, events: [event(2), event(1)] });
+  const cut = createRoomEvents(async () => ({ events: [event(1)], truncated: true }));
+  expect(await (await cut(get(good))).json()).toMatchObject({ complete: false, events: [event(1)] });
+});
+
+test("the extra event that detects a cut-off reply fits under the relay's own ceiling", () => {
+  expect(MAX_ROOM_EVENTS + 1).toBeLessThanOrEqual(500);
+});
+
+test("shared caches may hold a reply briefly and never past its lifetime", async () => {
+  const response = await createRoomEvents(async () => found())(get(good));
+  for (const header of ["cache-control", "surrogate-control"]) {
+    const value = response.headers.get(header)!;
+    expect(value).toContain(`max-age=${header === "cache-control" ? 0 : ROOM_EVENTS_TTL_SECONDS}`);
+    expect(value).toContain("stale-if-error=0");
+    expect(value).toContain("stale-while-revalidate=0");
+  }
+  expect(response.headers.get("cache-control")).toContain(`s-maxage=${ROOM_EVENTS_TTL_SECONDS}`);
+  expect(response.headers.get("access-control-allow-origin")).toBe("*");
+});
+
+test("refuses every spelling but one, unlisted kinds and other methods without reading", async () => {
+  let reads = 0;
+  const rooms = createRoomEvents(async () => { reads++; return found(); });
+  for (const query of ["", `?author=${author}`, `${good}&t=1`, `?kind=1059&author=${author}&limit=2`, good.replace("limit=2", "limit=02"), good.replace("limit=2", "limit=0"), good.replace("limit=2", `limit=${MAX_ROOM_EVENTS + 1}`), good.replace("1059", "0"), good.replace(author, author.toUpperCase()), good.replace(author, "a".repeat(63))]) {
+    const response = await rooms(get(query));
+    expect([query, response.status, response.headers.get("cache-control")]).toEqual([query, 400, "no-store"]);
+  }
+  expect((await rooms(get(good, { method: "POST" }))).status).toBe(405);
+  expect(reads).toBe(0);
+});
+
+test("identical reads share one relay query and excess distinct reads are refused", async () => {
+  let reads = 0, release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const rooms = createRoomEvents(async () => { reads++; await held; return found(); });
+  const waiting = [1, 1, 2, 3, 4].map((limit) => rooms(get(good.replace("limit=2", `limit=${limit}`))));
+  const refused = await rooms(get(good.replace("limit=2", "limit=5")));
+  expect([refused.status, refused.headers.get("cache-control")]).toEqual([503, "no-store"]);
+  release();
+  expect((await Promise.all(waiting)).map((response) => response.status)).toEqual([200, 200, 200, 200, 200]);
+  expect(reads).toBe(4);
+  expect((await rooms(get(good))).status).toBe(200);
+});
+
+test("a relay failure is never cached or mistaken for an empty room", async () => {
+  const rooms = createRoomEvents(async () => { throw new Error("relay detail"); });
+  const response = await rooms(get(good));
+  expect([response.status, response.headers.get("cache-control")]).toEqual([503, "no-store"]);
+  expect(await response.text()).toBe('{"error":"unavailable"}');
+});
+
+/** A stand-in relay on a real socket; `answer` sees each read's subscription. */
+async function withRelay(answer: (send: (frame: unknown[]) => void, subscription: string, close: () => void) => void, work: (url: string) => Promise<void>) {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
+    fetch(request, server) { if (server.upgrade(request)) return; return new Response("no", { status: 400 }); },
+    websocket: { message(ws, value) {
+      const [verb, subscription] = JSON.parse(String(value));
+      if (verb === "REQ") answer((frame) => ws.send(JSON.stringify(frame)), subscription, () => ws.close());
+    } },
+  });
+  try { await work(`ws://127.0.0.1:${server.port}`); } finally { server.stop(true); }
+}
+
+test("passes signed relay events through unchanged over a real socket", async () => {
+  const key = generateSecretKey(), pubkey = getPublicKey(key);
+  const wrap = JSON.parse(JSON.stringify(finalizeEvent({ kind: 1059, created_at: 1000, tags: [], content: "sealed" }, key)));
+  await withRelay((send, id) => { send(["EVENT", "someone-else", event(9)]); send(["EVENT", id, wrap]); send(["EOSE", id]); }, async (url) => {
+    const body = await (await createRoomEvents(localRelayQuery(url))(get(`?author=${pubkey}&kind=1059&limit=200`))).json() as { complete: boolean; events: NostrEvent[] };
+    expect(body).toMatchObject({ complete: true, events: [wrap] });
+    expect(verifyEvent(body.events[0])).toBe(true);
+  });
+});
+
+test("a refused, dropped, unanswered or unreachable read is an error, not an empty room", async () => {
+  const status = async (url: string) => (await createRoomEvents(localRelayQuery(url, 200))(get(good))).status;
+  await withRelay((send, id) => send(["CLOSED", id, "error: unavailable"]), async (url) => expect(await status(url)).toBe(503));
+  await withRelay((send, id, close) => { send(["EVENT", id, event(1)]); close(); }, async (url) => expect(await status(url)).toBe(503));
+  await withRelay(() => {}, async (url) => expect(await status(url)).toBe(503));
+  expect(await status("ws://127.0.0.1:1")).toBe(503);
+});
+
+test("stops reading at the size limit and reports the reply as incomplete", async () => {
+  const large = "x".repeat(1024 * 1024);
+  await withRelay((send, id) => { for (let n = 9; n > 0; n--) send(["EVENT", id, event(n, large)]); send(["EOSE", id]); }, async (url) => {
+    const body = await (await createRoomEvents(localRelayQuery(url))(get(good.replace("limit=2", "limit=200")))).json() as { complete: boolean; events: NostrEvent[] };
+    expect(body.complete).toBe(false);
+    expect(body.events.map((e) => e.created_at)).toEqual([1009, 1008, 1007]);
+  });
+});

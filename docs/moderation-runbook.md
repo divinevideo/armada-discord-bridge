@@ -82,6 +82,14 @@ keep that delivery failed and inspect the current canonical banlist and original
 action with an authorized operator. Do not clear its signed bytes or send marker
 to force a retry. Existing generations are conservatively treated as attempted.
 
+## Public room reads over HTTP
+
+The API process also answers `GET /api/rooms/events?author=<stream pubkey>&kind=<1059|33301>&limit=<1-400>`, so apps can open a room through Divine's cached API host instead of waiting on a new relay socket. It returns `{generatedAt, complete, events}`: the same signed, still encrypted events the relay gives any anonymous reader, newest first. It needs no credential and logs nothing about the caller.
+
+Parameters must appear once each, in that order; anything else is `400`. `complete` is `false` whenever older events were left out. At most four different reads run at once, and the rest get `503` so they cannot crowd out reports or staff decisions. A relay that refuses, drops or does not answer is also `503`, never an empty list.
+
+Replies may be cached for 5 seconds and must not be reused after that. A verified relay removal does not purge caches, so a removed carrier can still be returned for that long. A cached reply can also predate a ban, a key rotation or a closure: readers use it to show a room sooner, and take permission to send only from the relay subscription.
+
 ## Provisioning and key boundaries
 
 Owner signs genesis and grants locally. No owner private key belongs in the portal, database, relay, bot, moderation service or Kubernetes. Give the moderation member only the public community grants needed for removal/ban actions. Bot removal still needs the protocol's rekey/refounding ceremony. Public reading and previously copied messages cannot be revoked by an account ban.

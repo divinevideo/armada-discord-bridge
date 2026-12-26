@@ -15,6 +15,7 @@ import { Decisions } from "./decisions";
 import { Reports } from "./reports";
 import { Lifecycle } from "./lifecycle";
 import { migrateModeration } from "./policyStore";
+import { createRoomEvents, localRelayQuery, ROOM_EVENTS_PATH } from "./roomEvents";
 import { runModerationWorker, type WorkerHealth } from "./runtime";
 export async function runModerationService(options: { capacity?: ReturnType<typeof loadPublicCapacity> } = {}) {
   const required = (name: string) => { const value = process.env[name]; if (!value) throw new Error(`Missing ${name}`); return value; };
@@ -56,6 +57,7 @@ export async function runModerationService(options: { capacity?: ReturnType<type
     const handoff = new CoopHandoff(sql, { origin: required("MODERATION_COOP_ORIGIN"), apiKey: required("MODERATION_COOP_API_KEY"), orgId: required("MODERATION_COOP_ORG_ID"), accessClientId: process.env.MODERATION_COOP_ACCESS_CLIENT_ID, accessClientSecret: process.env.MODERATION_COOP_ACCESS_CLIENT_SECRET });
     if (config.communities.size !== 1 || ![...config.communities.values()].includes(required("MODERATION_COOP_ORG_ID"))) throw new Error("Coop organization mismatch");
     const pool = new RelayPool([relayUrl]);
+    const roomEvents = createRoomEvents(localRelayQuery(relayUrl));
     const decisions = new Decisions(sql, cipher, communities, config, lifecycle);
     const reports = new Reports(sql, cipher, new RelayEvidenceResolver(sql, (ids) => pool.queryStrict([{ ids }])), config.communities, config.evidenceMaxCases, lifecycle);
     const api = createModerationApi({ ...config, orgs: new Set(config.communities.values()), reports, decisions, lifecycle });
@@ -68,6 +70,7 @@ export async function runModerationService(options: { capacity?: ReturnType<type
       if (path === "/metrics") { try { return new Response(await collectMetrics(sql), { headers: { "content-type": "text/plain; version=0.0.4", "cache-control": "no-store" } }); } catch { return new Response("unavailable", { status: 503 }); } }
       if (path === "/write-readyz") return lifecycleWriteReadinessResponse(config, await apiReadiness(sql, cleanupFailed));
       if (path === "/readyz") return await apiReadiness(sql, cleanupFailed) ? new Response("ok") : new Response("unavailable", { status: 503 });
+      if (path === ROOM_EVENTS_PATH) return roomEvents(request);
       try { return await api(request); } catch { return Response.json({ error: "unavailable" }, { status: 503 }); }
     } });
     try { await new Promise<void>((resolve) => { if (stop.signal.aborted) resolve(); else stop.signal.addEventListener("abort", () => resolve(), { once: true }); }); }
