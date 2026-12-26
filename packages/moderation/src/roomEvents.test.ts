@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type NostrEvent } from "nostr-tools/pure";
-import { createRoomEvents, localRelayQuery, MAX_ROOM_EVENTS, ROOM_EVENTS_PATH, ROOM_EVENTS_TTL_SECONDS } from "./roomEvents";
+import { createRoomEvents, localRelayQuery, MAX_ROOM_EVENTS, ROOM_EVENTS_PATH } from "./roomEvents";
 
 const author = "a".repeat(64);
 const event = (n: number, content = "sealed"): NostrEvent => ({ id: n.toString(16).padStart(64, "0"), pubkey: author, kind: 1059, created_at: 1000 + n, tags: [], content, sig: "0".repeat(128) }) as NostrEvent;
@@ -28,15 +28,10 @@ test("the extra event that detects a cut-off reply fits under the relay's own ce
   expect(MAX_ROOM_EVENTS + 1).toBeLessThanOrEqual(500);
 });
 
-test("shared caches may hold a reply briefly and never past its lifetime", async () => {
+test("successful responses are uncached and readable cross-origin", async () => {
   const response = await createRoomEvents(async () => found())(get(good));
-  for (const header of ["cache-control", "surrogate-control"]) {
-    const value = response.headers.get(header)!;
-    expect(value).toContain(`max-age=${header === "cache-control" ? 0 : ROOM_EVENTS_TTL_SECONDS}`);
-    expect(value).toContain("stale-if-error=0");
-    expect(value).toContain("stale-while-revalidate=0");
-  }
-  expect(response.headers.get("cache-control")).toContain(`s-maxage=${ROOM_EVENTS_TTL_SECONDS}`);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("surrogate-control")).toBeNull();
   expect(response.headers.get("access-control-allow-origin")).toBe("*");
 });
 

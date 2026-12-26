@@ -84,11 +84,11 @@ to force a retry. Existing generations are conservatively treated as attempted.
 
 ## Public room reads over HTTP
 
-The API process also answers `GET /api/rooms/events?author=<stream pubkey>&kind=<1059|33301>&limit=<1-400>`, so apps can open a room through Divine's cached API host instead of waiting on a new relay socket. It returns `{generatedAt, complete, events}`: the same signed, still encrypted events the relay gives any anonymous reader, newest first. It needs no credential and logs nothing about the caller.
+The API process also answers `GET /api/rooms/events?author=<stream pubkey>&kind=<1059|33301>&limit=<1-400>`, so apps can read room history over HTTP. It returns `{generatedAt, complete, events}`: the same signed, still encrypted events the relay gives any anonymous reader, newest first. `generatedAt` is Unix time in seconds at the start of the relay read. Clients verify the returned signatures as they would on the relay. The endpoint needs no credential and logs nothing about the caller.
 
 Parameters must appear once each, in that order; anything else is `400`. `complete` is `false` whenever older events were left out. At most four different reads run at once, and the rest get `503` so they cannot crowd out reports or staff decisions. A relay that refuses, drops or does not answer is also `503`, never an empty list.
 
-Replies may be cached for 5 seconds and must not be reused after that. A verified relay removal does not purge caches, so a removed carrier can still be returned for that long. A cached reply can also predate a ban, a key rotation or a closure: readers use it to show a room sooner, and take permission to send only from the relay subscription.
+Replies carry `Cache-Control: no-store`. Relay removals do not invalidate HTTP caches, and stale copies could restore removed messages during an outage. A history snapshot can also predate a ban, a key rotation or a closure. Readers take permission to send from the live relay subscription.
 
 ## Provisioning and key boundaries
 

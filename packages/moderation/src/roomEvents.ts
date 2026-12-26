@@ -15,12 +15,6 @@ export const MAX_ROOM_EVENTS = 400;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 4;
 const QUERY_TIMEOUT_MS = 3000;
-/**
- * How long a shared cache may answer for the relay. A moderator's removal
- * deletes the carrier from the relay, and nothing purges the copies held by
- * caches, so this is also how long a removed message can still be handed out.
- */
-export const ROOM_EVENTS_TTL_SECONDS = 5;
 
 type Filter = { kinds: number[]; authors: string[]; limit: number };
 type Query = (filter: Filter) => Promise<{ events: NostrEvent[]; truncated: boolean }>;
@@ -65,11 +59,12 @@ export function localRelayQuery(relayUrl: string, timeoutMs = QUERY_TIMEOUT_MS):
   });
 }
 
-const json = (body: string, status: number, cache: Record<string, string>) =>
-  new Response(body, { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*", ...cache } });
-const refuse = (error: string, status: number) => json(JSON.stringify({ error }), status, { "cache-control": "no-store" });
+// Relay removals do not invalidate HTTP caches.
+const json = (body: string, status: number) =>
+  new Response(body, { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" } });
+const refuse = (error: string, status: number) => json(JSON.stringify({ error }), status);
 
-/** Exactly one spelling per read, so a shared cache holds one copy of it. */
+/** Require one canonical spelling of each supported read. */
 function parse(url: URL): { author: string; kind: number; limit: number } | undefined {
   const match = /^\?author=([0-9a-f]{64})&kind=([1-9][0-9]{0,4})&limit=([1-9][0-9]{0,2})$/.exec(url.search);
   if (!match) return;
@@ -79,12 +74,12 @@ function parse(url: URL): { author: string; kind: number; limit: number } | unde
 }
 
 /**
- * Public, cacheable reads of what the relay already gives any anonymous
+ * Public reads of what the relay already gives any anonymous
  * socket: signed events, still encrypted. Callers must verify them as they
  * would the relay's own frames.
  *
  * This is for showing a room sooner, never for deciding what is allowed. A
- * cached reply can predate a ban, a key rotation or a closure, so permission
+ * snapshot can predate a ban, a key rotation or a closure, so permission
  * to send still has to come from the relay subscription.
  */
 export function createRoomEvents(query: Query, now: () => number = Date.now): (request: Request) => Promise<Response> {
@@ -93,7 +88,7 @@ export function createRoomEvents(query: Query, now: () => number = Date.now): (r
     // Stamped before the read: the reply is at least as fresh as it claims.
     const generatedAt = Math.floor(now() / 1000);
     const { events, truncated } = await query({ kinds: [kind], authors: [author], limit: limit + 1 });
-    events.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1));
+    events.sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
     // A short reply has to say so. A reader that takes a cut-off control
     // history for the whole of it can miss an old ban.
     return JSON.stringify({ generatedAt, complete: !truncated && events.length <= limit, events: events.slice(0, limit) });
@@ -113,12 +108,6 @@ export function createRoomEvents(query: Query, now: () => number = Date.now): (r
     }
     let body: string;
     try { body = await pending; } catch { return refuse("unavailable", 503); }
-    // Surrogate-Control is what Divine's edge router reads. Both headers rule
-    // out stale reuse: a cache that outlived the relay would keep serving
-    // messages a moderator has removed.
-    return json(body, 200, {
-      "cache-control": `public, max-age=0, must-revalidate, s-maxage=${ROOM_EVENTS_TTL_SECONDS}, stale-while-revalidate=0, stale-if-error=0`,
-      "surrogate-control": `max-age=${ROOM_EVENTS_TTL_SECONDS}, stale-while-revalidate=0, stale-if-error=0`,
-    });
+    return json(body, 200);
   };
 }
