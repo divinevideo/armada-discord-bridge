@@ -24,6 +24,17 @@ test("claims completeness only when nothing was left out", async () => {
   expect(await (await cut(get(good))).json()).toMatchObject({ complete: false, events: [event(1)] });
 });
 
+test("queries invite bundles by their signer", async () => {
+  const invite = { ...event(1), kind: 33301, tags: [["d", "fixture"]] };
+  const rooms = createRoomEvents(async (filter) => {
+    expect(filter).toEqual({ kinds: [33301], authors: [author], limit: 3 });
+    return found(invite);
+  });
+  const response = await rooms(get(good.replace("kind=1059", "kind=33301")));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ complete: true, events: [invite] });
+});
+
 test("the extra event that detects a cut-off reply fits under the relay's own ceiling", () => {
   expect(MAX_ROOM_EVENTS + 1).toBeLessThanOrEqual(500);
 });

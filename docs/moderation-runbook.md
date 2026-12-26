@@ -84,7 +84,7 @@ to force a retry. Existing generations are conservatively treated as attempted.
 
 ## Public room reads over HTTP
 
-The API process also answers `GET /api/rooms/events?author=<stream pubkey>&kind=<1059|33301>&limit=<1-400>`, so apps can read room history over HTTP. It returns `{generatedAt, complete, events}`: the same signed, still encrypted events the relay gives any anonymous reader, newest first. `generatedAt` is Unix time in seconds at the start of the relay read. Clients verify the returned signatures as they would on the relay. The endpoint needs no credential and logs nothing about the caller.
+The API process also answers `GET /api/rooms/events?author=<pubkey>&kind=<1059|33301>&limit=<1-400>`, so apps can read room history over HTTP. Use the stream pubkey for kind `1059` and the invite link signer's pubkey for kind `33301`. The response includes `{generatedAt, complete, events}` with the same signed, still encrypted events the relay gives any anonymous reader, newest first. `generatedAt` is Unix time in seconds at the start of the relay read. Clients verify the returned signatures as they would on the relay. The endpoint needs no credential and logs nothing about the caller.
 
 Parameters must appear once each, in that order; anything else is `400`. `complete` is `false` whenever older events were left out. At most four different reads run at once, and the rest get `503` so they cannot crowd out reports or staff decisions. A relay that refuses, drops or does not answer is also `503`, never an empty list.
 
