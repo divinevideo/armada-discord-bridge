@@ -1,6 +1,9 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type NostrEvent } from "nostr-tools/pure";
-import { createRoomEvents, localRelayQuery, MAX_PENDING_ROOM_RESPONSES, MAX_ROOM_EVENTS, ROOM_EVENTS_PATH } from "./roomEvents";
+import { createRoomEvents, localRelayQuery, MAX_PENDING_ROOM_RESPONSES, MAX_ROOM_EVENTS, readCgroupMemoryPressure, ROOM_EVENTS_PATH } from "./roomEvents";
 
 const author = "a".repeat(64);
 const event = (n: number, content = "sealed"): NostrEvent => ({ id: n.toString(16).padStart(64, "0"), pubkey: author, kind: 1059, created_at: 1000 + n, tags: [], content, sig: "0".repeat(128) }) as NostrEvent;
@@ -160,31 +163,94 @@ test("refuses when pending responses exceed the cap while awaiting a relay read"
   expect(MAX_PENDING_ROOM_RESPONSES).toBe(16);
 });
 
-test("bounds pending responses over a real Bun.serve instance", async () => {
-  let release = () => {};
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  const rooms = createRoomEvents(async () => { await held; return found(event(1)); }, undefined, { maxPendingResponses: 2, responseIdleTimeoutSeconds: 5 });
+test("bounds pending responses over a real Bun.serve instance even when room activeRequests is zero", async () => {
+  let releaseHold = () => {};
+  const held = new Promise<void>((resolve) => { releaseHold = resolve; });
+  let reads = 0;
+  const rooms = createRoomEvents(async () => { reads++; return found(event(1)); }, undefined, { maxPendingResponses: 2, responseIdleTimeoutSeconds: 5, isMemoryPressured: () => false });
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request, srv) {
+    async fetch(request, srv) {
       const path = new URL(request.url).pathname;
       if (path === "/healthz") return new Response("ok");
+      if (path === "/hold") { await held; return new Response("ok"); }
       if (path === ROOM_EVENTS_PATH) return rooms(request, srv);
       return new Response(null, { status: 404 });
     },
   });
   try {
     const base = `http://127.0.0.1:${server.port}`;
-    const first = fetch(`${base}${ROOM_EVENTS_PATH}${good}`);
-    const second = fetch(`${base}${ROOM_EVENTS_PATH}${good}`);
+    const h1 = fetch(`${base}/hold`);
+    const h2 = fetch(`${base}/hold`);
     while (server.pendingRequests < 2) await Bun.sleep(5);
-    const third = await fetch(`${base}${ROOM_EVENTS_PATH}${good}`);
-    expect([third.status, third.headers.get("cache-control")]).toEqual([503, "no-store"]);
+    // Two non-room requests are pending on the server (room activeRequests is 0),
+    // so server.pendingRequests reaches 3 when the room read arrives and refuses it.
+    const refused = await fetch(`${base}${ROOM_EVENTS_PATH}${good}`);
+    expect([refused.status, refused.headers.get("cache-control")]).toEqual([503, "no-store"]);
+    expect(reads).toBe(0);
     expect((await fetch(`${base}/healthz`)).status).toBe(200);
-    release();
-    expect((await Promise.all([first, second])).map((r) => r.status)).toEqual([200, 200]);
+    releaseHold();
+    expect((await Promise.all([h1, h2])).map((r) => r.status)).toEqual([200, 200]);
+    expect((await fetch(`${base}${ROOM_EVENTS_PATH}${good}`)).status).toBe(200);
+    expect(reads).toBe(1);
   } finally {
     server.stop(true);
+  }
+});
+
+test("refuses room reads under cgroup memory pressure before and after awaiting a relay read", async () => {
+  let pressured = true, reads = 0;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const rooms = createRoomEvents(async () => { reads++; await held; return found(event(1)); }, undefined, { isMemoryPressured: () => pressured });
+  const before = await rooms(get(good));
+  expect([before.status, before.headers.get("cache-control")]).toEqual([503, "no-store"]);
+  expect(reads).toBe(0);
+
+  pressured = false;
+  const inflight = rooms(get(good));
+  pressured = true;
+  release();
+  const after = await inflight;
+  expect([after.status, after.headers.get("cache-control")]).toEqual([503, "no-store"]);
+  expect(reads).toBe(1);
+});
+
+test("readCgroupMemoryPressure handles cgroup v2, cgroup v1, inactive_file, and unconstrained hosts", () => {
+  const root = mkdtempSync(join(tmpdir(), "room-events-cgroup-"));
+  try {
+    expect(readCgroupMemoryPressure(join(root, "missing"))).toBe(false);
+
+    // cgroup v2
+    const v2 = join(root, "v2");
+    mkdirSync(v2);
+    writeFileSync(join(v2, "memory.max"), "max\n");
+    writeFileSync(join(v2, "memory.current"), "400000000\n");
+    expect(readCgroupMemoryPressure(v2)).toBe(false);
+
+    writeFileSync(join(v2, "memory.max"), "536870912\n"); // 512 MiB
+    writeFileSync(join(v2, "memory.current"), "300000000\n"); // ~56%
+    writeFileSync(join(v2, "memory.stat"), "anon 50000000\nsock 250000000\ninactive_file 0\n");
+    expect(readCgroupMemoryPressure(v2)).toBe(false);
+
+    writeFileSync(join(v2, "memory.current"), "400000000\n"); // ~74%, non-reclaimable
+    expect(readCgroupMemoryPressure(v2)).toBe(true);
+
+    // Reclaimable inactive_file brings working set below 65%
+    writeFileSync(join(v2, "memory.stat"), "anon 50000000\nsock 50000000\ninactive_file 200000000\n");
+    expect(readCgroupMemoryPressure(v2)).toBe(false);
+
+    // cgroup v1 fallback
+    const v1 = join(root, "v1");
+    mkdirSync(join(v1, "memory"), { recursive: true });
+    writeFileSync(join(v1, "memory", "memory.limit_in_bytes"), "536870912\n");
+    writeFileSync(join(v1, "memory", "memory.usage_in_bytes"), "400000000\n");
+    writeFileSync(join(v1, "memory", "memory.stat"), "total_inactive_file 0\n");
+    expect(readCgroupMemoryPressure(v1)).toBe(true);
+    writeFileSync(join(v1, "memory", "memory.stat"), "total_inactive_file 200000000\n");
+    expect(readCgroupMemoryPressure(v1)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

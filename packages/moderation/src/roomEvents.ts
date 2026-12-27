@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { NostrEvent } from "nostr-tools/pure";
 
 export const ROOM_EVENTS_PATH = "/api/rooms/events";
@@ -16,6 +17,9 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 4;
 export const MAX_PENDING_ROOM_RESPONSES = 16;
 const ROOM_RESPONSE_IDLE_TIMEOUT_SECONDS = 10;
+const MEMORY_PRESSURE_RATIO = 0.65;
+// Cgroup v1 reports an unconstrained limit near 2^63 bytes.
+const MAX_FINITE_CGROUP_LIMIT_BYTES = 1024 ** 5;
 const QUERY_TIMEOUT_MS = 3000;
 
 export interface RoomEventsServer {
@@ -26,6 +30,52 @@ export interface RoomEventsServer {
 export interface RoomEventsOptions {
   maxPendingResponses?: number;
   responseIdleTimeoutSeconds?: number;
+  isMemoryPressured?: () => boolean;
+}
+
+function readCgroupInt(path: string): number | undefined {
+  try {
+    const raw = readFileSync(path, "utf8").trim();
+    if (!raw || raw === "max") return undefined;
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0 && value < MAX_FINITE_CGROUP_LIMIT_BYTES ? value : undefined;
+  } catch { return undefined; }
+}
+
+function readCgroupStatField(path: string, field: string): number {
+  try {
+    const prefix = `${field} `;
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      if (line.startsWith(prefix)) {
+        const value = Number(line.slice(prefix.length));
+        return Number.isFinite(value) && value >= 0 ? value : 0;
+      }
+    }
+  } catch {}
+  return 0;
+}
+
+/**
+ * Checks whether the container's non-reclaimable memory (including kernel TCP
+ * socket buffers charged to the cgroup after Bun writes a reply to the socket)
+ * has reached the safety ceiling. Returns false outside a memory-limited cgroup.
+ */
+export function readCgroupMemoryPressure(cgroupRoot = "/sys/fs/cgroup", ratio = MEMORY_PRESSURE_RATIO): boolean {
+  const v2Max = readCgroupInt(`${cgroupRoot}/memory.max`);
+  if (v2Max !== undefined) {
+    const current = readCgroupInt(`${cgroupRoot}/memory.current`);
+    if (current === undefined || current < v2Max * ratio) return false;
+    const inactiveFile = readCgroupStatField(`${cgroupRoot}/memory.stat`, "inactive_file");
+    return Math.max(0, current - inactiveFile) >= v2Max * ratio;
+  }
+  const v1Max = readCgroupInt(`${cgroupRoot}/memory/memory.limit_in_bytes`);
+  if (v1Max !== undefined) {
+    const current = readCgroupInt(`${cgroupRoot}/memory/memory.usage_in_bytes`);
+    if (current === undefined || current < v1Max * ratio) return false;
+    const inactiveFile = readCgroupStatField(`${cgroupRoot}/memory/memory.stat`, "total_inactive_file");
+    return Math.max(0, current - inactiveFile) >= v1Max * ratio;
+  }
+  return false;
 }
 
 type Filter = { kinds: number[]; authors: string[]; limit: number };
@@ -98,6 +148,7 @@ function parse(url: URL): { author: string; kind: number; limit: number } | unde
 export function createRoomEvents(query: Query, now: () => number = Date.now, options: RoomEventsOptions = {}): (request: Request, server?: RoomEventsServer) => Promise<Response> {
   const maxPendingResponses = options.maxPendingResponses ?? MAX_PENDING_ROOM_RESPONSES;
   const responseIdleTimeoutSeconds = options.responseIdleTimeoutSeconds ?? ROOM_RESPONSE_IDLE_TIMEOUT_SECONDS;
+  const isMemoryPressured = options.isMemoryPressured ?? readCgroupMemoryPressure;
   const reads = new Map<string, Promise<Uint8Array>>();
   let activeRequests = 0;
   const read = async (author: string, kind: number, limit: number): Promise<Uint8Array> => {
@@ -113,13 +164,14 @@ export function createRoomEvents(query: Query, now: () => number = Date.now, opt
     if (request.method !== "GET") return refuse("method_not_allowed", 405);
     const input = parse(new URL(request.url));
     if (!input) return refuse("invalid_query", 400);
-    // Bun.serve buffers entire response bodies in native memory until the TCP
-    // socket drains — even for ReadableStreams — so bounding only relay queries
-    // lets slow or non-reading clients pile up gigabytes of 4 MiB responses and
-    // OOM the 512 MiB container. server.pendingRequests counts undrained
-    // response writers; refuse new reads once it reaches the cap, and shorten
-    // the idle timeout on accepted reads so stalled sockets free their buffers.
-    if (activeRequests >= maxPendingResponses || (server !== undefined && server.pendingRequests > maxPendingResponses)) {
+    // Bun.serve buffers large response bodies in native memory until the TCP
+    // socket drains (even for ReadableStreams), while smaller replies that fit
+    // in the kernel send buffer drop server.pendingRequests immediately yet
+    // stay charged to the container cgroup as kernel sock memory until the
+    // peer reads. Gate on both server-wide pendingRequests (shedding anonymous
+    // reads first under any server load) and cgroup memory pressure, and
+    // shorten the idle timeout on accepted reads so stalled sockets clear.
+    if (activeRequests >= maxPendingResponses || (server !== undefined && server.pendingRequests > maxPendingResponses) || isMemoryPressured()) {
       return refuse("busy", 503);
     }
     server?.timeout?.(request, responseIdleTimeoutSeconds);
@@ -137,7 +189,7 @@ export function createRoomEvents(query: Query, now: () => number = Date.now, opt
       let body: Uint8Array;
       try { body = await pending; } catch { return refuse("unavailable", 503); }
       if (request.signal?.aborted) return refuse("unavailable", 503);
-      if (server !== undefined && server.pendingRequests > maxPendingResponses) return refuse("busy", 503);
+      if ((server !== undefined && server.pendingRequests > maxPendingResponses) || isMemoryPressured()) return refuse("busy", 503);
       return new Response(body, { status: 200, headers: RESPONSE_HEADERS });
     } finally {
       activeRequests--;
