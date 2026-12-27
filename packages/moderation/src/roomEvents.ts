@@ -14,7 +14,19 @@ const KINDS = new Set([1059, 33301]);
 export const MAX_ROOM_EVENTS = 400;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 4;
+export const MAX_PENDING_ROOM_RESPONSES = 16;
+const ROOM_RESPONSE_IDLE_TIMEOUT_SECONDS = 10;
 const QUERY_TIMEOUT_MS = 3000;
+
+export interface RoomEventsServer {
+  readonly pendingRequests: number;
+  timeout?: (request: Request, seconds: number) => void;
+}
+
+export interface RoomEventsOptions {
+  maxPendingResponses?: number;
+  responseIdleTimeoutSeconds?: number;
+}
 
 type Filter = { kinds: number[]; authors: string[]; limit: number };
 type Query = (filter: Filter) => Promise<{ events: NostrEvent[]; truncated: boolean }>;
@@ -60,9 +72,10 @@ export function localRelayQuery(relayUrl: string, timeoutMs = QUERY_TIMEOUT_MS):
 }
 
 // Relay removals do not invalidate HTTP caches.
-const json = (body: string, status: number) =>
-  new Response(body, { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" } });
-const refuse = (error: string, status: number) => json(JSON.stringify({ error }), status);
+const RESPONSE_HEADERS = { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" } as const;
+const refuse = (error: string, status: number) =>
+  new Response(JSON.stringify({ error }), { status, headers: RESPONSE_HEADERS });
+const encoder = new TextEncoder();
 
 /** Require one canonical spelling of each supported read. */
 function parse(url: URL): { author: string; kind: number; limit: number } | undefined {
@@ -82,32 +95,52 @@ function parse(url: URL): { author: string; kind: number; limit: number } | unde
  * snapshot can predate a ban, a key rotation or a closure, so permission
  * to send still has to come from the relay subscription.
  */
-export function createRoomEvents(query: Query, now: () => number = Date.now): (request: Request) => Promise<Response> {
-  const reads = new Map<string, Promise<string>>();
-  const read = async (author: string, kind: number, limit: number): Promise<string> => {
+export function createRoomEvents(query: Query, now: () => number = Date.now, options: RoomEventsOptions = {}): (request: Request, server?: RoomEventsServer) => Promise<Response> {
+  const maxPendingResponses = options.maxPendingResponses ?? MAX_PENDING_ROOM_RESPONSES;
+  const responseIdleTimeoutSeconds = options.responseIdleTimeoutSeconds ?? ROOM_RESPONSE_IDLE_TIMEOUT_SECONDS;
+  const reads = new Map<string, Promise<Uint8Array>>();
+  let activeRequests = 0;
+  const read = async (author: string, kind: number, limit: number): Promise<Uint8Array> => {
     // Stamped before the read: the reply is at least as fresh as it claims.
     const generatedAt = Math.floor(now() / 1000);
     const { events, truncated } = await query({ kinds: [kind], authors: [author], limit: limit + 1 });
     events.sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
     // A short reply has to say so. A reader that takes a cut-off control
     // history for the whole of it can miss an old ban.
-    return JSON.stringify({ generatedAt, complete: !truncated && events.length <= limit, events: events.slice(0, limit) });
+    return encoder.encode(JSON.stringify({ generatedAt, complete: !truncated && events.length <= limit, events: events.slice(0, limit) }));
   };
-  return async (request) => {
+  return async (request, server) => {
     if (request.method !== "GET") return refuse("method_not_allowed", 405);
     const input = parse(new URL(request.url));
     if (!input) return refuse("invalid_query", 400);
-    const key = `${input.author}:${input.kind}:${input.limit}`;
-    let pending = reads.get(key);
-    if (!pending) {
-      // This process also takes reports and staff decisions. Anonymous reads
-      // are refused before they can queue up and crowd those out.
-      if (reads.size >= MAX_CONCURRENT_READS) return refuse("busy", 503);
-      pending = read(input.author, input.kind, input.limit).finally(() => reads.delete(key));
-      reads.set(key, pending);
+    // Bun.serve buffers entire response bodies in native memory until the TCP
+    // socket drains — even for ReadableStreams — so bounding only relay queries
+    // lets slow or non-reading clients pile up gigabytes of 4 MiB responses and
+    // OOM the 512 MiB container. server.pendingRequests counts undrained
+    // response writers; refuse new reads once it reaches the cap, and shorten
+    // the idle timeout on accepted reads so stalled sockets free their buffers.
+    if (activeRequests >= maxPendingResponses || (server !== undefined && server.pendingRequests > maxPendingResponses)) {
+      return refuse("busy", 503);
     }
-    let body: string;
-    try { body = await pending; } catch { return refuse("unavailable", 503); }
-    return json(body, 200);
+    server?.timeout?.(request, responseIdleTimeoutSeconds);
+    activeRequests++;
+    try {
+      const key = `${input.author}:${input.kind}:${input.limit}`;
+      let pending = reads.get(key);
+      if (!pending) {
+        // This process also takes reports and staff decisions. Anonymous reads
+        // are refused before they can queue up and crowd those out.
+        if (reads.size >= MAX_CONCURRENT_READS) return refuse("busy", 503);
+        pending = read(input.author, input.kind, input.limit).finally(() => reads.delete(key));
+        reads.set(key, pending);
+      }
+      let body: Uint8Array;
+      try { body = await pending; } catch { return refuse("unavailable", 503); }
+      if (request.signal?.aborted) return refuse("unavailable", 503);
+      if (server !== undefined && server.pendingRequests > maxPendingResponses) return refuse("busy", 503);
+      return new Response(body, { status: 200, headers: RESPONSE_HEADERS });
+    } finally {
+      activeRequests--;
+    }
   };
 }

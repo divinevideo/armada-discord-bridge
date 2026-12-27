@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type NostrEvent } from "nostr-tools/pure";
-import { createRoomEvents, localRelayQuery, MAX_ROOM_EVENTS, ROOM_EVENTS_PATH } from "./roomEvents";
+import { createRoomEvents, localRelayQuery, MAX_PENDING_ROOM_RESPONSES, MAX_ROOM_EVENTS, ROOM_EVENTS_PATH } from "./roomEvents";
 
 const author = "a".repeat(64);
 const event = (n: number, content = "sealed"): NostrEvent => ({ id: n.toString(16).padStart(64, "0"), pubkey: author, kind: 1059, created_at: 1000 + n, tags: [], content, sig: "0".repeat(128) }) as NostrEvent;
@@ -114,4 +114,77 @@ test("stops reading at the size limit and reports the reply as incomplete", asyn
     expect(body.complete).toBe(false);
     expect(body.events.map((e) => e.created_at)).toEqual([1009, 1008, 1007]);
   });
+});
+
+test("refuses new room reads when pending responses hit the cap and shortens idle timeout on accepted reads", async () => {
+  let reads = 0;
+  const timeouts: number[] = [];
+  const rooms = createRoomEvents(async () => { reads++; return found(event(1)); }, undefined, { maxPendingResponses: 2, responseIdleTimeoutSeconds: 7 });
+  const busyServer = { pendingRequests: 3, timeout: (_req: Request, seconds: number) => { timeouts.push(seconds); } };
+  const refused = await rooms(get(good), busyServer);
+  expect([refused.status, refused.headers.get("cache-control")]).toEqual([503, "no-store"]);
+  expect(await refused.text()).toBe('{"error":"busy"}');
+  expect(reads).toBe(0);
+  expect(timeouts).toEqual([]);
+
+  const okServer = { pendingRequests: 2, timeout: (_req: Request, seconds: number) => { timeouts.push(seconds); } };
+  const ok = await rooms(get(good), okServer);
+  expect(ok.status).toBe(200);
+  expect(reads).toBe(1);
+  expect(timeouts).toEqual([7]);
+});
+
+test("refuses excess coalesced in-flight requests and releases capacity after completion", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const rooms = createRoomEvents(async () => { await held; return found(event(1)); }, undefined, { maxPendingResponses: 2 });
+  const first = rooms(get(good));
+  const second = rooms(get(good));
+  const third = await rooms(get(good));
+  expect([third.status, third.headers.get("cache-control")]).toEqual([503, "no-store"]);
+  release();
+  expect((await Promise.all([first, second])).map((r) => r.status)).toEqual([200, 200]);
+  expect((await rooms(get(good))).status).toBe(200);
+});
+
+test("refuses when pending responses exceed the cap while awaiting a relay read", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const rooms = createRoomEvents(async () => { await held; return found(event(1)); }, undefined, { maxPendingResponses: 2 });
+  const server = { pendingRequests: 1 };
+  const pending = rooms(get(good), server);
+  server.pendingRequests = 3;
+  release();
+  const response = await pending;
+  expect([response.status, response.headers.get("cache-control")]).toEqual([503, "no-store"]);
+  expect(MAX_PENDING_ROOM_RESPONSES).toBe(16);
+});
+
+test("bounds pending responses over a real Bun.serve instance", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const rooms = createRoomEvents(async () => { await held; return found(event(1)); }, undefined, { maxPendingResponses: 2, responseIdleTimeoutSeconds: 5 });
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request, srv) {
+      const path = new URL(request.url).pathname;
+      if (path === "/healthz") return new Response("ok");
+      if (path === ROOM_EVENTS_PATH) return rooms(request, srv);
+      return new Response(null, { status: 404 });
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const first = fetch(`${base}${ROOM_EVENTS_PATH}${good}`);
+    const second = fetch(`${base}${ROOM_EVENTS_PATH}${good}`);
+    while (server.pendingRequests < 2) await Bun.sleep(5);
+    const third = await fetch(`${base}${ROOM_EVENTS_PATH}${good}`);
+    expect([third.status, third.headers.get("cache-control")]).toEqual([503, "no-store"]);
+    expect((await fetch(`${base}/healthz`)).status).toBe(200);
+    release();
+    expect((await Promise.all([first, second])).map((r) => r.status)).toEqual([200, 200]);
+  } finally {
+    server.stop(true);
+  }
 });

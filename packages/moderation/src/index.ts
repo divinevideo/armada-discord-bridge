@@ -64,13 +64,13 @@ export async function runModerationService(options: { capacity?: ReturnType<type
     let cleanupFailed = false, handoffRunning = false;
     const dispatch = setInterval(() => { if (handoffRunning) return; handoffRunning = true; void handoff.tick().catch(() => {}).finally(() => { handoffRunning = false; }); }, 1000);
     const cleanup = setInterval(() => { void reports.expire().then(() => { cleanupFailed = false; }, () => { cleanupFailed = true; }); }, 30_000);
-    const server = Bun.serve({ hostname: "0.0.0.0", port, maxRequestBodySize: 65_536, idleTimeout: 30, async fetch(request) {
+    const server = Bun.serve({ hostname: "0.0.0.0", port, maxRequestBodySize: 65_536, idleTimeout: 30, async fetch(request, server) {
       const path = new URL(request.url).pathname;
       if (path === "/healthz") return new Response("ok");
       if (path === "/metrics") { try { return new Response(await collectMetrics(sql), { headers: { "content-type": "text/plain; version=0.0.4", "cache-control": "no-store" } }); } catch { return new Response("unavailable", { status: 503 }); } }
       if (path === "/write-readyz") return lifecycleWriteReadinessResponse(config, await apiReadiness(sql, cleanupFailed));
       if (path === "/readyz") return await apiReadiness(sql, cleanupFailed) ? new Response("ok") : new Response("unavailable", { status: 503 });
-      if (path === ROOM_EVENTS_PATH) return roomEvents(request);
+      if (path === ROOM_EVENTS_PATH) return roomEvents(request, server);
       try { return await api(request); } catch { return Response.json({ error: "unavailable" }, { status: 503 }); }
     } });
     try { await new Promise<void>((resolve) => { if (stop.signal.aborted) resolve(); else stop.signal.addEventListener("abort", () => resolve(), { once: true }); }); }
